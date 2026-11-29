@@ -13,6 +13,7 @@ dir=$root/upstream
 
 # The suites around what the series patches, beside the tests it changes itself.
 suites=(
+	"packages/catalog/test/compat-*.test.ts"
 	"packages/ai/test/auth-*.test.ts"
 	"packages/ai/test/anthropic-message-thread*.test.ts"
 	"packages/coding-agent/test/*auto-reset*.test.ts"

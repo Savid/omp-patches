@@ -32,6 +32,7 @@ Each patch's header says what it changes and why. Upstream status is `Pending` (
 | 0006 | ai | [drain accounts whose saved reset is about to lapse](patches/0006-feat-ai-drain-accounts-whose-saved-reset-is-about-to.patch) | Pending |
 | 0007 | coding-agent | [auth gateway spends saved resets before they expire](patches/0007-feat-coding-agent-auth-gateway-spends-saved-resets-b.patch) | Pending |
 | 0008 | ai | [keep caching when a client leaves out older thinking](patches/0008-fix-ai-keep-caching-when-a-client-leaves-out-older-t.patch) | Pending |
+| 0009 | ai,catalog | [Google AI plan subscription provider](patches/0009-feat-ai-catalog-Google-AI-plan-subscription-provider.patch) | Pending |
 
 <!-- patches:end -->
 
@@ -49,6 +50,18 @@ consent in the gateway's `/state/.omp/agent/config.yml`:
 claudeResets: { autoRedeem5h: "yes", autoRedeemWeekly: "yes", autoRedeemFable: "yes" }
 codexResets: { autoRedeem5h: "yes", autoRedeemWeekly: "yes" }
 ```
+
+Patch 0009 adds the `google-ai-plan` provider. Its sign-in needs a Google `Desktop app` OAuth client of your own,
+and whichever container holds the login refreshes it — the broker, not the gateway — so both variables belong in
+the **broker**:
+
+```sh
+docker run -e OMP_GOOGLE_AI_PLAN_CLIENT_ID=… -e OMP_GOOGLE_AI_PLAN_CLIENT_SECRET=… … broker
+omp auth-broker login google-ai-plan --via=user@broker-host   # forwards port 51123 for the browser callback
+```
+
+Without them the access token lapses about an hour after sign-in and every refresh fails, naming this requirement;
+the login itself stays stored. `OMP_GOOGLE_AI_PLAN_TOKEN` takes a per-user quota bearer minted elsewhere instead.
 
 ## Change a patch
 
