@@ -51,6 +51,18 @@ claudeResets: { autoRedeem5h: "yes", autoRedeemWeekly: "yes", autoRedeemFable: "
 codexResets: { autoRedeem5h: "yes", autoRedeemWeekly: "yes" }
 ```
 
+Patch 0009 adds the `google-ai-plan` provider. Its sign-in needs a Google `Desktop app` OAuth client of your own,
+and whichever container holds the login refreshes it — the broker, not the gateway — so both variables belong in
+the **broker**:
+
+```sh
+docker run -e OMP_GOOGLE_AI_PLAN_CLIENT_ID=… -e OMP_GOOGLE_AI_PLAN_CLIENT_SECRET=… … broker
+omp auth-broker login google-ai-plan --via=user@broker-host   # forwards port 51123 for the browser callback
+```
+
+Without them the access token lapses about an hour after sign-in and every refresh fails, naming this requirement;
+the login itself stays stored. `OMP_GOOGLE_AI_PLAN_TOKEN` takes a per-user quota bearer minted elsewhere instead.
+
 ## Change a patch
 
 ```sh
