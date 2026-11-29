@@ -34,10 +34,10 @@ Amp-Thread-ID: https://ampcode.com/threads/T-01a21294-5968-75ff-96f8-d8cf54ca52a
  create mode 100644 packages/ai/test/anthropic-left-out-thinking-caching.test.ts
 
 diff --git a/packages/ai/src/providers/anthropic.ts b/packages/ai/src/providers/anthropic.ts
-index 52f76a05..6e2c0595 100644
+index 838b56e6..f0884fd1 100644
 --- a/packages/ai/src/providers/anthropic.ts
 +++ b/packages/ai/src/providers/anthropic.ts
-@@ -4513,6 +4513,49 @@ function applyCacheControlToMessage(message: MessageParam, cacheControl: Anthrop
+@@ -4582,6 +4582,49 @@ function applyCacheControlToMessage(message: MessageParam, cacheControl: Anthrop
  	return false;
  }
  
@@ -87,7 +87,7 @@ index 52f76a05..6e2c0595 100644
  function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?: AnthropicCacheControl): void {
  	if (!cacheControl) return;
  
-@@ -4598,11 +4641,13 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
+@@ -4667,11 +4710,13 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
  	//
  	// Priority order:
  	// 1. Most recent trailing message
@@ -104,7 +104,7 @@ index 52f76a05..6e2c0595 100644
  	//
  	// Count only successful block decorations toward the message budget so an uncacheable
  	// block (such as a thinking-only assistant) does not silently consume a breakpoint.
-@@ -4613,6 +4658,13 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
+@@ -4682,6 +4727,13 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
  			appliedCount++;
  		}
  	}

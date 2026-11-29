@@ -24,10 +24,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 packages/ai/test/auth-gateway-codex-reasoning-replay.test.ts
 
 diff --git a/packages/ai/src/providers/transform-messages.ts b/packages/ai/src/providers/transform-messages.ts
-index 1ea29f08..5770193e 100644
+index f96a5717..0f73ca95 100644
 --- a/packages/ai/src/providers/transform-messages.ts
 +++ b/packages/ai/src/providers/transform-messages.ts
-@@ -1211,6 +1211,14 @@ export function transformMessages<TApi extends Api>(
+@@ -1219,6 +1219,14 @@ export function transformMessages<TApi extends Api>(
  					if (carriesSameModelReasoning && sanitized.summary === false) {
  						return { type: "thinking" as const, thinking: sanitized.thinking, [kCarriedReasoning]: true };
  					}

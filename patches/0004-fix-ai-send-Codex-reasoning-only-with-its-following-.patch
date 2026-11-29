@@ -42,7 +42,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 packages/ai/src/providers/openai-codex/replayed-reasoning.ts
 
 diff --git a/packages/ai/src/provider-session-state.ts b/packages/ai/src/provider-session-state.ts
-index 08a7beae..f11fd2cc 100644
+index 99325411..96a0b446 100644
 --- a/packages/ai/src/provider-session-state.ts
 +++ b/packages/ai/src/provider-session-state.ts
 @@ -32,6 +32,8 @@
@@ -51,14 +51,14 @@ index 08a7beae..f11fd2cc 100644
   *   Resetting from the outside would close a socket a retry may still be on.
 + *   `rejectedReasoning` is replayed reasoning some account refused; it stays,
 + *   since sending it again risks another failed request.
-  * - **Antigravity** — `lastGoodEndpoint` is endpoint-scoped; the agent /
-  *   conversation ids are conversation-scoped. Neither depends on the account.
   * - **GitLab Duo** — the active workflow is account-bound, but it is a live
+  *   server-side workflow plus socket, and the switch happens *inside* the
+  *   request that may still be resuming it. Tearing it down here would abort the
 diff --git a/packages/ai/src/providers/openai-codex-responses.ts b/packages/ai/src/providers/openai-codex-responses.ts
-index cb691b3e..a8d7c446 100644
+index ff8d541f..e6cf7c06 100644
 --- a/packages/ai/src/providers/openai-codex-responses.ts
 +++ b/packages/ai/src/providers/openai-codex-responses.ts
-@@ -98,6 +98,11 @@ import {
+@@ -99,6 +99,11 @@ import {
  	planSteeredRequest,
  	toSteerInputItems,
  } from "./openai-codex/live-steering";
@@ -70,7 +70,7 @@ index cb691b3e..a8d7c446 100644
  import { CodexApiError } from "./openai-codex/response-handler";
  import { getCodexAttestationHeader } from "./openai-codex-attestation";
  export { createOpenAICodexCompactionRequestContext } from "./openai-codex-compaction";
-@@ -142,6 +147,7 @@ import {
+@@ -143,6 +148,7 @@ import {
  	convertResponsesAssistantMessage,
  	convertResponsesInputContent,
  	createSequentialCutoffSummaryState,
@@ -78,7 +78,7 @@ index cb691b3e..a8d7c446 100644
  	encodeResponsesToolCallId,
  	encodeTextSignatureV1,
  	escapeReplayedControlTokens,
-@@ -452,6 +458,8 @@ export interface CodexProviderSessionState extends ProviderSessionState {
+@@ -454,6 +460,8 @@ export interface CodexProviderSessionState extends ProviderSessionState {
  	metadataSessions: Map<string, CodexMetadataSessionState>;
  	/** `configuration_update` effort baselines, keyed by model + session. */
  	effortControls: Map<string, OpenAIEffortControlState<ReasoningConfig["effort"]>>;
@@ -87,7 +87,7 @@ index cb691b3e..a8d7c446 100644
  }
  
  /** Request classification encoded in Codex turn metadata. */
-@@ -1304,6 +1312,7 @@ function createCodexRequestContext(
+@@ -1306,6 +1314,7 @@ function createCodexRequestContext(
  	};
  
  	const providerSessionState = getCodexProviderSessionState(options?.providerSessionState);
@@ -95,7 +95,7 @@ index cb691b3e..a8d7c446 100644
  	const isolatedTransportState =
  		contextOptions.isolateCompactionTransport && options?.codexCompaction
  			? createCodexProviderSessionState()
-@@ -1548,11 +1557,25 @@ async function openInitialCodexEventStream(
+@@ -1550,11 +1559,25 @@ async function openInitialCodexEventStream(
  	} else if (websocketState) {
  		releaseIdleCodexWebSocket(websocketState);
  	}
@@ -126,7 +126,7 @@ index cb691b3e..a8d7c446 100644
  	}
  }
  
-@@ -2723,6 +2746,9 @@ class CodexStreamProcessor {
+@@ -2735,6 +2758,9 @@ class CodexStreamProcessor {
  		if (await this.#tryDropRejectedAccessPrograms(error)) {
  			return true;
  		}
@@ -136,7 +136,7 @@ index cb691b3e..a8d7c446 100644
  		if (await this.#tryRecoverWhitespaceToolCallLoop(error)) {
  			return true;
  		}
-@@ -2901,6 +2927,33 @@ class CodexStreamProcessor {
+@@ -2913,6 +2939,33 @@ class CodexStreamProcessor {
  		) {
  			return false;
  		}
@@ -170,7 +170,7 @@ index cb691b3e..a8d7c446 100644
  		this.#closeOpenBlocksForReplay();
  		const websocketState = this.requestContext.websocketState;
  		if (websocketState) resetCodexWebSocketAppendState(websocketState);
-@@ -2913,7 +2966,6 @@ class CodexStreamProcessor {
+@@ -2925,7 +2978,6 @@ class CodexStreamProcessor {
  		} else {
  			await this.#reopenSseStream(websocketState);
  		}
@@ -178,7 +178,7 @@ index cb691b3e..a8d7c446 100644
  	}
  
  	/**
-@@ -4488,7 +4540,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
+@@ -4530,7 +4582,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
  		msgIndex += 1;
  	}
  
@@ -298,10 +298,10 @@ index 00000000..036b0b22
 +	return REJECTION_PATTERN.test(error.message);
 +}
 diff --git a/packages/ai/src/providers/openai-responses-server.ts b/packages/ai/src/providers/openai-responses-server.ts
-index d40cf4b1..92c3cf5b 100644
+index 15fc52fb..23f92b2c 100644
 --- a/packages/ai/src/providers/openai-responses-server.ts
 +++ b/packages/ai/src/providers/openai-responses-server.ts
-@@ -428,23 +428,9 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
+@@ -429,23 +429,9 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
  							id: msg.id,
  							phase: msg.phase,
  						});
@@ -329,10 +329,10 @@ index d40cf4b1..92c3cf5b 100644
  					}
  				}
 diff --git a/packages/ai/src/providers/openai-shared.ts b/packages/ai/src/providers/openai-shared.ts
-index 2d542e1c..6607de9d 100644
+index affd0410..21b8d0f8 100644
 --- a/packages/ai/src/providers/openai-shared.ts
 +++ b/packages/ai/src/providers/openai-shared.ts
-@@ -2669,6 +2669,29 @@ function isResponsesAssistantTurnBoundary(item: ResponseInput[number]): boolean
+@@ -2729,6 +2729,29 @@ function isResponsesAssistantTurnBoundary(item: ResponseInput[number]): boolean
  	return "role" in item && item.role !== "assistant";
  }
  
