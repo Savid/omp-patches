@@ -1,0 +1,933 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Davis <1709934+Savid@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 01:49:20 +0000
+Subject: [PATCH] feat(ai,catalog): Google AI plan subscription provider
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+omp can sign in to a Google AI plan (Pro/Ultra) and use the subscription as an
+account. The new `google-ai-plan` provider serves Gemini on the per-user quota
+method, which spends the signed-in plan's quota instead of a billed API
+project, through the `google-interactions` transport the base already ships but
+no provider pointed at. Its roster is the four models the plan serves — Gemini
+4 Neon, Hydrogen and Carbon, and Gemini 3.5 Flash-Lite — each with the thinking
+levels that model takes, priced at zero because the plan covers the turn.
+
+Sign-in is a whole-flow hook rather than a declarative rule: Google binds this
+grant to a key pair created on the machine that signed in (DPoP, RFC 9449), and
+the OAuth engine does not speak it. `omp login google-ai-plan` runs PKCE on a
+loopback redirect, exchanges the code with a proof signed by that key, checks
+the ID token, and stores the key on the credential; refresh re-signs every call
+and answers Google's nonce and clock-skew refusals. The grant records its
+scope, and the entry names the one it must hold, so a sign-in that loses Gemini
+access turns the provider off instead of failing every request.
+
+No OAuth client ships here. Google approves a client per application and does
+not allow one application to use another's, so the operator registers their own
+`Desktop app` client and names it in OMP_GOOGLE_AI_PLAN_CLIENT_ID and
+OMP_GOOGLE_AI_PLAN_CLIENT_SECRET; sign-in says so when they are unset.
+OMP_GOOGLE_AI_PLAN_TOKEN takes a per-user quota bearer minted elsewhere in
+place of a stored grant, and OMP_GOOGLE_AI_PLAN_BASE_URL aims the rows at a
+proxy or a stand-in endpoint.
+
+The provider's catalog and auth entries are authored in TypeScript, in the
+compiled shapes `compat/auth.ts` and `compat/providers.ts` already read,
+instead of as KDL rules: the generated `rules.json` and `models.json` are
+single-line bundles whose every regeneration would collide with this patch.
+Both merges keep the base's own entry if a later omp ships this provider
+itself, so the patch stays applicable either way.
+
+Upstream-Status: Pending
+Amp-Thread-ID: https://ampcode.com/threads/T-01a224cf-738a-76aa-bc6b-2c771d7d823f
+---
+ packages/ai/src/registry/hooks/custom.ts      |   2 +
+ .../ai/src/registry/oauth/google-ai-plan.ts   | 291 ++++++++++++++++++
+ packages/ai/test/google-ai-plan-login.test.ts | 234 ++++++++++++++
+ packages/catalog/src/compat/auth.ts           |   8 +-
+ packages/catalog/src/compat/google-ai-plan.ts |  95 ++++++
+ packages/catalog/src/compat/providers.ts      |  20 +-
+ .../src/provider-models/descriptors.ts        |   2 +
+ .../catalog/src/provider-models/special.ts    |  18 +-
+ .../test/google-ai-plan-provider.test.ts      |  75 +++++
+ 9 files changed, 738 insertions(+), 7 deletions(-)
+ create mode 100644 packages/ai/src/registry/oauth/google-ai-plan.ts
+ create mode 100644 packages/ai/test/google-ai-plan-login.test.ts
+ create mode 100644 packages/catalog/src/compat/google-ai-plan.ts
+ create mode 100644 packages/catalog/test/google-ai-plan-provider.test.ts
+
+diff --git a/packages/ai/src/registry/hooks/custom.ts b/packages/ai/src/registry/hooks/custom.ts
+index 80f631d8..917a8b57 100644
+--- a/packages/ai/src/registry/hooks/custom.ts
++++ b/packages/ai/src/registry/hooks/custom.ts
+@@ -15,6 +15,7 @@ export const CUSTOM_LOGIN_HOOKS: Record<string, Lazy<LoginHook>> = {
+ 	"devin-cli": () => import("../oauth/devin-cli").then(module => module.loginDevinCliHook),
+ 	"devin-windsurf": () => import("../oauth/devin-windsurf").then(module => module.loginDevinWindsurfHook),
+ 	"antigravity-cli": () => import("../oauth/antigravity-cli").then(module => module.loginAntigravityCli),
++	"google-ai-plan": () => import("../oauth/google-ai-plan").then(module => module.loginGoogleAiPlan),
+ 	"kiro-login": () => import("../oauth/kiro").then(module => module.loginKiroHook),
+ };
+ export const CUSTOM_REFRESH_HOOKS: Record<string, Lazy<RefreshHook>> = {
+@@ -22,6 +23,7 @@ export const CUSTOM_REFRESH_HOOKS: Record<string, Lazy<RefreshHook>> = {
+ 	cursor: () => import("../oauth/cursor").then(module => module.refreshCursorHook),
+ 	snowflake: () => import("../oauth/snowflake").then(module => module.refreshSnowflakeToken),
+ 	"antigravity-cli": () => import("../oauth/antigravity-cli").then(module => module.refreshAntigravityCli),
++	"google-ai-plan": () => import("../oauth/google-ai-plan").then(module => module.refreshGoogleAiPlan),
+ 	"kiro-refresh": () => import("../oauth/kiro").then(module => module.refreshKiroHook),
+ };
+ export const CUSTOM_SIGN_OUT_HOOKS: Record<string, Lazy<SignOutHook>> = {};
+diff --git a/packages/ai/src/registry/oauth/google-ai-plan.ts b/packages/ai/src/registry/oauth/google-ai-plan.ts
+new file mode 100644
+index 00000000..439d5021
+--- /dev/null
++++ b/packages/ai/src/registry/oauth/google-ai-plan.ts
+@@ -0,0 +1,291 @@
++/**
++ * `login "custom" hook="google-ai-plan"`: Google sign-in for a Google AI plan
++ * (Pro/Ultra) subscription, whose quota the per-user quota method bills.
++ *
++ * Google issues this grant to a `Desktop app` OAuth client and binds the
++ * refresh token to a key pair created on this machine (DPoP, RFC 9449): every
++ * call to the token endpoint carries a proof signed with that key, which the
++ * declarative OAuth engine does not speak. Model requests send the access
++ * token as a plain bearer, without DPoP.
++ *
++ * omp ships no client. Google approves a client per application and does not
++ * allow one application to use another's, so the operator registers their own
++ * `Desktop app` client and names it in `OMP_GOOGLE_AI_PLAN_CLIENT_ID` /
++ * `OMP_GOOGLE_AI_PLAN_CLIENT_SECRET`. An installed app's secret is not a
++ * secret (RFC 8252 §8.5); the loopback redirect, PKCE and DPoP are what
++ * protect the sign-in.
++ */
++import { GOOGLE_AI_PLAN, GOOGLE_AI_PLAN_SCOPE } from "@oh-my-pi/pi-catalog/compat/google-ai-plan";
++import { $env } from "@oh-my-pi/pi-utils";
++import * as AIError from "../../error";
++import { OAuthCallbackFlow } from "./callback-server";
++import {
++	type DpopKey,
++	generateDpopKey,
++	importDpopKey,
++	parseDpopPrivateJwk,
++	randomDpopJti,
++	signDpopProof,
++} from "./dpop";
++import { generatePKCE } from "./pkce";
++import type { OAuthController, OAuthCredentials } from "./types";
++
++const AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth";
++const TOKEN_URL = "https://oauth2.googleapis.com/token";
++const SCOPES = ["openid", "email", "profile", GOOGLE_AI_PLAN_SCOPE];
++/** Loopback port the flow asks for first; Google accepts any loopback port, so a busy one falls back. */
++const CALLBACK_PORT = 51_123;
++const TOKEN_TIMEOUT_MS = 30_000;
++const SIGN_IN_AGAIN = "The Google AI plan sign-in is no longer valid. Sign in again.";
++
++interface TokenResponse {
++	access_token?: string;
++	refresh_token?: string;
++	expires_in?: number;
++	scope?: string;
++	id_token?: string;
++	error?: string;
++	error_description?: string;
++}
++
++interface GoogleAiPlanClient {
++	clientId: string;
++	clientSecret: string;
++}
++
++/** The operator's own Google `Desktop app` client. */
++export function googleAiPlanClient(): GoogleAiPlanClient {
++	const clientId = $env.OMP_GOOGLE_AI_PLAN_CLIENT_ID?.trim();
++	const clientSecret = $env.OMP_GOOGLE_AI_PLAN_CLIENT_SECRET?.trim();
++	if (!clientId || !clientSecret) {
++		throw new AIError.ConfigurationError(
++			"Google AI plan sign-in needs your own Google OAuth client: set OMP_GOOGLE_AI_PLAN_CLIENT_ID and OMP_GOOGLE_AI_PLAN_CLIENT_SECRET to a `Desktop app` client that Google approved for the generative-language.peruserquota scope.",
++		);
++	}
++	return { clientId, clientSecret };
++}
++
++interface TokenResult {
++	status: number;
++	body: TokenResponse;
++	/** Latest `DPoP-Nonce`; a refresh that omits it is answered with `use_dpop_nonce`. */
++	nonce: string | undefined;
++	/** Google's clock in Unix seconds, from the `Date` header; used when this host's clock is off. */
++	serverTime: number | undefined;
++}
++
++async function postToken(
++	client: GoogleAiPlanClient,
++	params: Record<string, string>,
++	proof: string,
++	ctrl: Pick<OAuthController, "fetch" | "signal">,
++): Promise<TokenResult> {
++	const response = await (ctrl.fetch ?? fetch)(TOKEN_URL, {
++		method: "POST",
++		headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json", DPoP: proof },
++		body: new URLSearchParams({ ...params, client_id: client.clientId, client_secret: client.clientSecret }),
++		signal: ctrl.signal
++			? AbortSignal.any([ctrl.signal, AbortSignal.timeout(TOKEN_TIMEOUT_MS)])
++			: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
++	});
++	const text = await response.text();
++	let body: TokenResponse;
++	try {
++		body = JSON.parse(text) as TokenResponse;
++	} catch {
++		body = { error: `HTTP ${response.status}`, error_description: text.slice(0, 500) };
++	}
++	const serverTime = Date.parse(response.headers.get("date") ?? "");
++	return {
++		status: response.status,
++		body,
++		nonce: response.headers.get("dpop-nonce") ?? undefined,
++		serverTime: Number.isNaN(serverTime) ? undefined : Math.floor(serverTime / 1000),
++	};
++}
++
++function tokenErrorText(body: TokenResponse, status: number): string {
++	return `${status} ${body.error ?? ""} ${body.error_description ?? ""}`.trim();
++}
++
++/** Claims of the ID token Google returned, checked as its docs require. */
++function readIdToken(idToken: string | undefined, nonce: string, clientId: string): { email?: string } {
++	if (!idToken) throw new AIError.OAuthError("Google sign-in returned no ID token", { kind: "token-exchange" });
++	// The token comes straight from Google's token endpoint over TLS, so the
++	// claims are read without verifying the signature (OpenID Connect Core 3.1.3.7).
++	let claims: { iss?: string; aud?: string; exp?: number; nonce?: string; email?: string };
++	try {
++		claims = JSON.parse(Buffer.from(idToken.split(".")[1] ?? "", "base64url").toString("utf8"));
++	} catch {
++		throw new AIError.OAuthError("Google sign-in returned an unreadable ID token", { kind: "token-exchange" });
++	}
++	const issuerOk = claims.iss === "https://accounts.google.com" || claims.iss === "accounts.google.com";
++	const notExpired = (claims.exp ?? 0) * 1000 > Date.now() - 60_000;
++	if (!issuerOk || claims.aud !== clientId || claims.nonce !== nonce || !notExpired) {
++		throw new AIError.OAuthError("Google sign-in returned an ID token that failed validation", {
++			kind: "token-exchange",
++		});
++	}
++	return { email: claims.email };
++}
++
++/** When the access token really expires; omp refreshes ahead of this. */
++function accessExpiry(body: TokenResponse): number {
++	return Date.now() + (body.expires_in ?? 3599) * 1000;
++}
++
++// ---------------------------------------------------------------------------
++// Login
++// ---------------------------------------------------------------------------
++
++class GoogleAiPlanFlow extends OAuthCallbackFlow {
++	readonly #client: GoogleAiPlanClient;
++	#verifier = "";
++	#nonce = "";
++	#dpop: { key: DpopKey; privateJwk: NonNullable<OAuthCredentials["dpopKey"]> } | undefined;
++
++	constructor(ctrl: OAuthController, client: GoogleAiPlanClient) {
++		super(ctrl, { preferredPort: CALLBACK_PORT, callbackHostname: "127.0.0.1", callbackPath: "/oauth2callback" });
++		this.#client = client;
++	}
++
++	async generateAuthUrl(state: string, redirectUri: string): Promise<{ url: string; instructions?: string }> {
++		const { verifier, challenge } = await generatePKCE();
++		this.#verifier = verifier;
++		this.#nonce = randomDpopJti();
++		this.#dpop = await generateDpopKey();
++		const params = new URLSearchParams({
++			client_id: this.#client.clientId,
++			redirect_uri: redirectUri,
++			response_type: "code",
++			scope: SCOPES.join(" "),
++			code_challenge: challenge,
++			code_challenge_method: "S256",
++			// Google returns a refresh token only for an offline grant with consent.
++			access_type: "offline",
++			prompt: "consent",
++			state,
++			nonce: this.#nonce,
++		});
++		return {
++			url: `${AUTHORIZE_URL}?${params}`,
++			instructions: "Sign in with the Google account that holds your Google AI plan.",
++		};
++	}
++
++	async exchangeToken(code: string, _state: string, redirectUri: string): Promise<OAuthCredentials> {
++		const dpop = this.#dpop;
++		if (!dpop) {
++			throw new AIError.OAuthError("Sign-in state was lost", { kind: "configuration", provider: GOOGLE_AI_PLAN });
++		}
++		// The code-exchange proof uses the code's hash as `jti`; a random one
++		// fails and burns the single-use code.
++		const jti = Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(code))).toString(
++			"base64url",
++		);
++		const { status, body } = await postToken(
++			this.#client,
++			{ grant_type: "authorization_code", code, code_verifier: this.#verifier, redirect_uri: redirectUri },
++			await signDpopProof(dpop.key, { htm: "POST", htu: TOKEN_URL, jti }),
++			this.ctrl,
++		);
++		if (status !== 200 || !body.access_token || !body.refresh_token) {
++			throw new AIError.OAuthError(`Google sign-in failed: ${tokenErrorText(body, status)}`, {
++				kind: "token-exchange",
++				provider: GOOGLE_AI_PLAN,
++				status,
++			});
++		}
++		const scope = body.scope ?? "";
++		if (!scope.split(" ").includes(GOOGLE_AI_PLAN_SCOPE)) {
++			throw new AIError.OAuthError(
++				"Google did not grant Gemini access for the AI plan. Sign in again and leave that permission checked.",
++				{ kind: "token-exchange", provider: GOOGLE_AI_PLAN },
++			);
++		}
++		const { email } = readIdToken(body.id_token, this.#nonce, this.#client.clientId);
++		return {
++			access: body.access_token,
++			refresh: body.refresh_token,
++			expires: accessExpiry(body),
++			scope,
++			dpopKey: dpop.privateJwk,
++			...(email ? { email } : {}),
++		};
++	}
++}
++
++/** Sign in to a Google AI plan and return the grant omp stores. */
++export async function loginGoogleAiPlan(ctrl: OAuthController): Promise<OAuthCredentials> {
++	return await new GoogleAiPlanFlow(ctrl, googleAiPlanClient()).login();
++}
++
++// ---------------------------------------------------------------------------
++// Refresh
++// ---------------------------------------------------------------------------
++
++async function postRefresh(
++	client: GoogleAiPlanClient,
++	refreshToken: string,
++	key: DpopKey,
++	claims: { nonce?: string; iat?: number },
++	signal?: AbortSignal,
++): Promise<TokenResult> {
++	const proof = await signDpopProof(key, { htm: "POST", htu: TOKEN_URL, jti: randomDpopJti(), ...claims });
++	return await postToken(client, { grant_type: "refresh_token", refresh_token: refreshToken }, proof, { signal });
++}
++
++/** Refresh the access token, carrying the DPoP binding Google tied the grant to. */
++export async function refreshGoogleAiPlan(
++	credentials: OAuthCredentials,
++	signal?: AbortSignal,
++): Promise<OAuthCredentials> {
++	const client = googleAiPlanClient();
++	const privateJwk = parseDpopPrivateJwk(credentials.dpopKey);
++	// A row without the bound key cannot produce a proof Google accepts.
++	if (!privateJwk) {
++		throw new AIError.OAuthError(SIGN_IN_AGAIN, {
++			kind: "token-refresh",
++			provider: GOOGLE_AI_PLAN,
++			definitive: true,
++		});
++	}
++	const key = await importDpopKey(privateJwk);
++	const proof: { nonce?: string; iat?: number } = {};
++	if (typeof credentials.dpopNonce === "string") proof.nonce = credentials.dpopNonce;
++	let result = await postRefresh(client, credentials.refresh, key, proof, signal);
++	// Two refusals are fixed by retrying once each, in either order. A stale
++	// nonce (and none at all after sign-in) is answered with `use_dpop_nonce`
++	// and a fresh one. A clock more than 10 s ahead of Google's is answered with
++	// `invalid_dpop_proof`; the retry takes its proof time from the `Date` header.
++	for (let retry = 0; retry < 2; retry++) {
++		if (result.body.error === "use_dpop_nonce" && result.nonce && proof.nonce !== result.nonce) {
++			proof.nonce = result.nonce;
++		} else if (result.body.error === "invalid_dpop_proof" && proof.iat === undefined && result.serverTime) {
++			proof.iat = result.serverTime;
++		} else {
++			break;
++		}
++		result = await postRefresh(client, credentials.refresh, key, proof, signal);
++	}
++	const { status, body, nonce } = result;
++	if (status !== 200 || !body.access_token) {
++		// Google names these two as final: the grant expired or was revoked, or
++		// the client may no longer use it. Everything else may be transient.
++		const definitive = body.error === "invalid_grant" || body.error === "unauthorized_client";
++		throw new AIError.OAuthError(
++			definitive ? SIGN_IN_AGAIN : `Google token refresh failed: ${tokenErrorText(body, status)}`,
++			{ kind: "token-refresh", provider: GOOGLE_AI_PLAN, status, definitive },
++		);
++	}
++	// Keep Google's newest nonce, else the one this request just used successfully.
++	const dpopNonce = nonce ?? proof.nonce;
++	return {
++		...credentials,
++		access: body.access_token,
++		expires: accessExpiry(body),
++		dpopKey: privateJwk,
++		...(body.refresh_token ? { refresh: body.refresh_token } : {}),
++		...(dpopNonce ? { dpopNonce } : {}),
++	};
++}
+diff --git a/packages/ai/test/google-ai-plan-login.test.ts b/packages/ai/test/google-ai-plan-login.test.ts
+new file mode 100644
+index 00000000..18ee7e66
+--- /dev/null
++++ b/packages/ai/test/google-ai-plan-login.test.ts
+@@ -0,0 +1,234 @@
++import { afterEach, describe, expect, it, vi } from "bun:test";
++import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
++import { generateDpopKey } from "@oh-my-pi/pi-ai/registry/oauth/dpop";
++import { loginGoogleAiPlan, refreshGoogleAiPlan } from "@oh-my-pi/pi-ai/registry/oauth/google-ai-plan";
++import type { OAuthController, OAuthCredentials } from "@oh-my-pi/pi-ai/registry/oauth/types";
++
++const CLIENT_ID = "test-client.apps.googleusercontent.com";
++const CLIENT_SECRET = "test-client-secret";
++const QUOTA_SCOPE = "https://www.googleapis.com/auth/generative-language.peruserquota";
++const TOKEN_URL = "https://oauth2.googleapis.com/token";
++
++interface TokenCall {
++	params: URLSearchParams;
++	proof: { header: Record<string, unknown>; payload: Record<string, unknown>; verified: boolean };
++}
++
++function base64urlJson(value: unknown): string {
++	return Buffer.from(JSON.stringify(value)).toString("base64url");
++}
++
++/** An ID token as Google returns it: claims only, read without verifying the signature. */
++function idToken(claims: Record<string, unknown>): string {
++	return `${base64urlJson({ alg: "RS256" })}.${base64urlJson(claims)}.signature`;
++}
++
++/** Decode a DPoP proof and check its ES256 signature against the key it carries. */
++async function readProof(proof: string): Promise<TokenCall["proof"]> {
++	const [headerPart, payloadPart, signaturePart] = proof.split(".");
++	const header = JSON.parse(Buffer.from(headerPart ?? "", "base64url").toString()) as Record<string, unknown>;
++	const payload = JSON.parse(Buffer.from(payloadPart ?? "", "base64url").toString()) as Record<string, unknown>;
++	const key = await crypto.subtle.importKey(
++		"jwk",
++		header.jwk as { kty: string; crv: string; x: string; y: string },
++		{ name: "ECDSA", namedCurve: "P-256" },
++		false,
++		["verify"],
++	);
++	const verified = await crypto.subtle.verify(
++		{ name: "ECDSA", hash: "SHA-256" },
++		key,
++		Buffer.from(signaturePart ?? "", "base64url"),
++		new TextEncoder().encode(`${headerPart}.${payloadPart}`),
++	);
++	return { header, payload, verified };
++}
++
++/** Collects token-endpoint calls and answers them from `replies`. */
++function tokenEndpoint(replies: { status: number; body: unknown; headers?: Record<string, string> }[]) {
++	const calls: TokenCall[] = [];
++	const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
++		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
++		expect(url).toBe(TOKEN_URL);
++		const headers = new Headers(init?.headers);
++		calls.push({
++			params: new URLSearchParams(String(init?.body)),
++			proof: await readProof(headers.get("dpop") ?? ""),
++		});
++		const reply = replies[Math.min(calls.length - 1, replies.length - 1)]!;
++		return Response.json(reply.body, { status: reply.status, headers: reply.headers });
++	};
++	return { calls, fetch: fetchImpl as unknown as NonNullable<OAuthController["fetch"]> };
++}
++
++/** Answer the token endpoint through the global fetch, as refresh uses it. */
++function installTokenEndpoint(replies: Parameters<typeof tokenEndpoint>[0]) {
++	const endpoint = tokenEndpoint(replies);
++	vi.spyOn(globalThis, "fetch").mockImplementation(
++		Object.assign(endpoint.fetch as typeof fetch, { preconnect: fetch.preconnect }),
++	);
++	return endpoint;
++}
++
++function withClient(): void {
++	Bun.env.OMP_GOOGLE_AI_PLAN_CLIENT_ID = CLIENT_ID;
++	Bun.env.OMP_GOOGLE_AI_PLAN_CLIENT_SECRET = CLIENT_SECRET;
++}
++
++/** Drives the loopback flow by pasting the redirect URL back, as a headless host does. */
++async function signIn(endpoint: ReturnType<typeof tokenEndpoint>): Promise<{
++	credentials: OAuthCredentials;
++	authUrl: URL;
++}> {
++	let authUrl: URL | undefined;
++	const credentials = await loginGoogleAiPlan({
++		fetch: endpoint.fetch,
++		onAuth: info => {
++			authUrl = new URL(info.url);
++		},
++		onManualCodeInput: async () => {
++			const state = authUrl?.searchParams.get("state") ?? "";
++			return `http://127.0.0.1:51123/oauth2callback?code=auth-code&state=${state}`;
++		},
++	});
++	if (!authUrl) throw new Error("the flow never published an authorization URL");
++	return { credentials: credentials as OAuthCredentials, authUrl };
++}
++
++const GRANT = {
++	access_token: "access-1",
++	refresh_token: "refresh-1",
++	expires_in: 3599,
++	scope: `openid email profile ${QUOTA_SCOPE}`,
++};
++
++afterEach(() => {
++	vi.restoreAllMocks();
++	delete Bun.env.OMP_GOOGLE_AI_PLAN_CLIENT_ID;
++	delete Bun.env.OMP_GOOGLE_AI_PLAN_CLIENT_SECRET;
++});
++
++describe("google-ai-plan sign-in", () => {
++	it("is offered as a login by the registry, so `omp login google-ai-plan` reaches this flow", () => {
++		const definition = getProviderDefinition("google-ai-plan");
++
++		expect(definition?.name).toBe("Google AI plan (Gemini)");
++		expect(typeof definition?.login).toBe("function");
++		expect(typeof definition?.refreshToken).toBe("function");
++	});
++
++	it("refuses to start without the operator's own Google client", async () => {
++		await expect(loginGoogleAiPlan({})).rejects.toThrow(/OMP_GOOGLE_AI_PLAN_CLIENT_ID/);
++	});
++
++	it("asks for the per-user quota scope and exchanges the code with a bound DPoP proof", async () => {
++		withClient();
++		const endpoint = tokenEndpoint([
++			{
++				status: 200,
++				body: { ...GRANT, id_token: "" },
++				headers: { "dpop-nonce": "nonce-1" },
++			},
++		]);
++		// The ID token's nonce has to match the one in the authorization URL, so
++		// it is built after the flow published that URL.
++		let authNonce = "";
++		const original = endpoint.fetch;
++		const withIdToken: OAuthController["fetch"] = async (input, init) => {
++			const response = await original!(input, init);
++			const body = (await response.json()) as Record<string, unknown>;
++			return Response.json({
++				...body,
++				id_token: idToken({
++					iss: "https://accounts.google.com",
++					aud: CLIENT_ID,
++					exp: Math.floor(Date.now() / 1000) + 600,
++					nonce: authNonce,
++					email: "plan-holder@example.com",
++				}),
++			});
++		};
++		let authUrl: URL | undefined;
++		const credentials = (await loginGoogleAiPlan({
++			fetch: withIdToken,
++			onAuth: info => {
++				authUrl = new URL(info.url);
++				authNonce = authUrl.searchParams.get("nonce") ?? "";
++			},
++			onManualCodeInput: async () =>
++				`http://127.0.0.1:51123/oauth2callback?code=auth-code&state=${authUrl?.searchParams.get("state")}`,
++		})) as OAuthCredentials;
++
++		const scopes = (authUrl?.searchParams.get("scope") ?? "").split(" ");
++		expect(scopes).toContain(QUOTA_SCOPE);
++		expect(authUrl?.searchParams.get("code_challenge_method")).toBe("S256");
++		// Google only returns a refresh token for an offline grant with consent.
++		expect(authUrl?.searchParams.get("access_type")).toBe("offline");
++
++		const [exchange] = endpoint.calls;
++		expect(exchange?.params.get("grant_type")).toBe("authorization_code");
++		expect(exchange?.params.get("code_verifier")).toBeTruthy();
++		expect(exchange?.proof.verified).toBe(true);
++		expect(exchange?.proof.payload.htu).toBe(TOKEN_URL);
++		// The exchange proof's jti is the code's hash; a random one burns the code.
++		const codeHash = Buffer.from(
++			await crypto.subtle.digest("SHA-256", new TextEncoder().encode("auth-code")),
++		).toString("base64url");
++		expect(exchange?.proof.payload.jti).toBe(codeHash);
++
++		expect(credentials.access).toBe("access-1");
++		expect(credentials.refresh).toBe("refresh-1");
++		expect(credentials.email).toBe("plan-holder@example.com");
++		// The key Google bound the grant to is stored, or the grant cannot refresh.
++		expect(credentials.dpopKey?.crv).toBe("P-256");
++		expect(credentials.dpopKey?.d).toBeTruthy();
++	});
++
++	it("rejects a grant that did not include Gemini access", async () => {
++		withClient();
++		const endpoint = tokenEndpoint([{ status: 200, body: { ...GRANT, scope: "openid email profile" } }]);
++
++		await expect(signIn(endpoint)).rejects.toThrow(/did not grant Gemini access/);
++	});
++});
++
++/** A real P-256 pair, so a proof signed with it verifies. */
++async function storedGrant(): Promise<OAuthCredentials> {
++	const { privateJwk } = await generateDpopKey();
++	return { access: "old-access", refresh: "refresh-1", expires: 0, dpopKey: privateJwk };
++}
++
++describe("google-ai-plan refresh", () => {
++	it("retries once with the nonce Google demands and keeps it for next time", async () => {
++		withClient();
++		const endpoint = installTokenEndpoint([
++			{ status: 400, body: { error: "use_dpop_nonce" }, headers: { "dpop-nonce": "nonce-2" } },
++			{ status: 200, body: { access_token: "access-2", expires_in: 3599 }, headers: { "dpop-nonce": "nonce-3" } },
++		]);
++
++		const refreshed = await refreshGoogleAiPlan(await storedGrant());
++
++		expect(endpoint.calls).toHaveLength(2);
++		expect(endpoint.calls[0]?.proof.payload.nonce).toBeUndefined();
++		expect(endpoint.calls[1]?.proof.payload.nonce).toBe("nonce-2");
++		expect(endpoint.calls[1]?.proof.verified).toBe(true);
++		expect(refreshed.access).toBe("access-2");
++		expect(refreshed.dpopNonce).toBe("nonce-3");
++		expect(refreshed.expires).toBeGreaterThan(Date.now());
++	});
++
++	it("reports a revoked grant as one that must sign in again", async () => {
++		withClient();
++		installTokenEndpoint([{ status: 400, body: { error: "invalid_grant" } }]);
++
++		await expect(refreshGoogleAiPlan(await storedGrant())).rejects.toThrow(/sign in again/i);
++	});
++
++	it("refuses a stored row that has no bound key instead of signing a useless proof", async () => {
++		withClient();
++		const endpoint = installTokenEndpoint([{ status: 200, body: { access_token: "access-2" } }]);
++
++		await expect(refreshGoogleAiPlan({ access: "a", refresh: "r", expires: 0 })).rejects.toThrow(/sign in again/i);
++		expect(endpoint.calls).toHaveLength(0);
++	});
++});
+diff --git a/packages/catalog/src/compat/auth.ts b/packages/catalog/src/compat/auth.ts
+index c195e6e8..777e8f44 100644
+--- a/packages/catalog/src/compat/auth.ts
++++ b/packages/catalog/src/compat/auth.ts
+@@ -3,10 +3,16 @@
+  * provider display metadata, env-var fallbacks and the declarative login /
+  * refresh flow that `@oh-my-pi/pi-ai`'s registry engines interpret.
+  */
++import { GOOGLE_AI_PLAN_AUTH } from "./google-ai-plan";
+ import rules from "./rules.json";
+ import type { CompiledAuthProvider } from "./types";
+ 
+-const providers = rules.auth.providers as readonly CompiledAuthProvider[];
++const compiled = rules.auth.providers as readonly CompiledAuthProvider[];
++// `google-ai-plan` is authored in TypeScript, not KDL, so it is not in the
++// compiled stratum; a base that carries its own entry keeps that one.
++const providers: readonly CompiledAuthProvider[] = compiled.some(p => p.id === GOOGLE_AI_PLAN_AUTH.id)
++	? compiled
++	: [...compiled, GOOGLE_AI_PLAN_AUTH];
+ const byId: Record<string, CompiledAuthProvider> = Object.fromEntries(providers.map(p => [p.id, p]));
+ 
+ /** Every compiled auth provider in `/login` display order. */
+diff --git a/packages/catalog/src/compat/google-ai-plan.ts b/packages/catalog/src/compat/google-ai-plan.ts
+new file mode 100644
+index 00000000..465ce5a5
+--- /dev/null
++++ b/packages/catalog/src/compat/google-ai-plan.ts
+@@ -0,0 +1,95 @@
++/**
++ * Catalog entries for `google-ai-plan`: the Gemini models a Google AI plan
++ * (Pro/Ultra) subscription serves on its own per-user quota, through the
++ * `google-interactions` transport.
++ *
++ * The rest of the rule tree is compiled from `rules/*.kdl` into `rules.json`.
++ * This provider's two entries are authored here instead, in the compiled
++ * shapes `auth.ts` and `providers.ts` already read, so the provider needs no
++ * regenerated `rules.json` or `models.json` and nothing else in the bundle
++ * moves when it is added or dropped.
++ *
++ * The roster is fixed: the per-user quota method has no model-listing call, so
++ * there is nothing to discover. `bundle "never"` keeps the rows out of
++ * generated bundles; the provider's model manager
++ * (`provider-models/special.ts`) is their only consumer.
++ */
++import type { CompiledAuthProvider, CompiledProvider, CompiledSeedModel } from "./types";
++
++/** Provider and auth id. */
++export const GOOGLE_AI_PLAN = "google-ai-plan";
++
++/** Env var holding a ready per-user quota bearer token, instead of a stored sign-in. */
++export const GOOGLE_AI_PLAN_TOKEN_ENV = "OMP_GOOGLE_AI_PLAN_TOKEN";
++
++/** Env var that aims the rows at a proxy or a stand-in endpoint. */
++export const GOOGLE_AI_PLAN_BASE_URL_ENV = "OMP_GOOGLE_AI_PLAN_BASE_URL";
++
++/** Default endpoint, including the API version the transport appends its method to. */
++export const GOOGLE_AI_PLAN_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
++
++/** The scope that makes a request spend the plan's quota instead of a billed project. */
++export const GOOGLE_AI_PLAN_SCOPE = "https://www.googleapis.com/auth/generative-language.peruserquota";
++
++/** Gemini 4 Neon and Hydrogen offer `xhigh`; Carbon stops at `high`. */
++const GEMINI_4_LEVELS = ["low", "medium", "high", "xhigh"];
++
++function model(id: string, name: string, efforts: string[], defaultLevel: string): CompiledSeedModel {
++	return {
++		id,
++		name,
++		api: "google-interactions",
++		provider: GOOGLE_AI_PLAN,
++		baseUrl: GOOGLE_AI_PLAN_BASE_URL,
++		reasoning: true,
++		input: ["text", "image"],
++		supportsTools: true,
++		// The plan covers usage: a per-user quota request is never billed.
++		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++		contextWindow: 1_048_576,
++		maxTokens: 65_536,
++		thinking: { mode: "google-level", efforts, defaultLevel },
++	};
++}
++
++/** The models the plan serves, with the thinking level each takes by default. */
++const MODELS: CompiledSeedModel[] = [
++	model("gemini-4-neon", "Gemini 4 Neon", GEMINI_4_LEVELS, "high"),
++	model("gemini-4-hydrogen", "Gemini 4 Hydrogen", GEMINI_4_LEVELS, "medium"),
++	model("gemini-4-carbon", "Gemini 4 Carbon", ["low", "medium", "high"], "medium"),
++	model("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", ["minimal", "low", "medium", "high"], "medium"),
++];
++
++/**
++ * Sign-in is a whole-flow hook: Google binds this grant to a key pair created
++ * on the machine that signed in (DPoP, RFC 9449), which the declarative OAuth
++ * engine does not speak. Requests carry the access token as a plain bearer.
++ */
++export const GOOGLE_AI_PLAN_AUTH: CompiledAuthProvider = {
++	id: GOOGLE_AI_PLAN,
++	name: "Google AI plan (Gemini)",
++	connectedName: "Google AI plan",
++	activeNotice: "Using your Google AI plan quota.",
++	loginSubscription: true,
++	// A bearer minted elsewhere (another host's sign-in, a proxy) stands in for
++	// a stored grant. It is an access token, so it lasts about an hour.
++	env: { vars: [GOOGLE_AI_PLAN_TOKEN_ENV] },
++	oauthTokenEnv: [GOOGLE_AI_PLAN_TOKEN_ENV],
++	// A grant that lost the quota scope keeps the sign-in and turns the provider
++	// off, rather than failing every request with a 403.
++	requiredScope: GOOGLE_AI_PLAN_SCOPE,
++	manageUrl: "https://myaccount.google.com/permissions",
++	manageLabel: "Google account permissions",
++	apiKeyFormat: "bearer",
++	login: { kind: "custom", hook: GOOGLE_AI_PLAN },
++	refresh: { kind: "hook", hook: GOOGLE_AI_PLAN },
++};
++
++export const GOOGLE_AI_PLAN_PROVIDER: CompiledProvider = {
++	id: GOOGLE_AI_PLAN,
++	defaultModel: "gemini-4-neon",
++	envVars: [GOOGLE_AI_PLAN_TOKEN_ENV],
++	baseUrl: GOOGLE_AI_PLAN_BASE_URL,
++	baseUrlEnv: GOOGLE_AI_PLAN_BASE_URL_ENV,
++	seed: { bundle: "never", precedence: "seed", models: MODELS },
++};
+diff --git a/packages/catalog/src/compat/providers.ts b/packages/catalog/src/compat/providers.ts
+index 7f1b16b5..a9828df8 100644
+--- a/packages/catalog/src/compat/providers.ts
++++ b/packages/catalog/src/compat/providers.ts
+@@ -5,20 +5,30 @@
+  * per-provider model-manager factories; the generator bundles seed rows per
+  * each entry's `bundle` policy.
+  */
++import { GOOGLE_AI_PLAN_PROVIDER } from "./google-ai-plan";
+ import rules from "./rules.json";
+ import type { Api, ModelSpec } from "../types";
+ import type { CompiledProvider } from "./types";
+ 
+ const EMPTY: readonly ModelSpec<Api>[] = [];
+ 
++// `google-ai-plan` is authored in TypeScript, not KDL, so it is not in the
++// compiled tree; a base that carries its own entry keeps that one.
++const entries: Readonly<Record<string, CompiledProvider>> = Object.fromEntries(
++	Object.entries({
++		[GOOGLE_AI_PLAN_PROVIDER.id]: GOOGLE_AI_PLAN_PROVIDER,
++		...(rules.providers as Record<string, CompiledProvider>),
++	}).sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)),
++);
++
+ /** Every catalog provider entry keyed by id (sorted). */
+ export function providerEntries(): Readonly<Record<string, CompiledProvider>> {
+-	return rules.providers;
++	return entries;
+ }
+ 
+ /** One provider's catalog entry, or `undefined` for ids without one. */
+ export function providerEntry(provider: string): CompiledProvider | undefined {
+-	return rules.providers[provider];
++	return entries[provider];
+ }
+ 
+ /**
+@@ -27,12 +37,12 @@ export function providerEntry(provider: string): CompiledProvider | undefined {
+  * declared override env resolve it against {@link providerBaseUrlEnv}.
+  */
+ export function providerBaseUrl(provider: string): string | undefined {
+-	return rules.providers[provider]?.baseUrl;
++	return entries[provider]?.baseUrl;
+ }
+ 
+ /** The override env var declared on a provider's `base-url` node, if any. */
+ export function providerBaseUrlEnv(provider: string): string | undefined {
+-	return rules.providers[provider]?.baseUrlEnv;
++	return entries[provider]?.baseUrlEnv;
+ }
+ 
+ /**
+@@ -42,5 +52,5 @@ export function providerBaseUrlEnv(provider: string): string | undefined {
+ export function seedModels<TApi extends Api = Api>(provider: string): readonly ModelSpec<TApi>[] {
+ 	// Compile-time validated JSON; the only untyped edge is `thinking`/`compat`
+ 	// arriving as resolved-key records rather than the spec interfaces.
+-	return (rules.providers[provider]?.seed?.models ?? EMPTY) as unknown as readonly ModelSpec<TApi>[];
++	return (entries[provider]?.seed?.models ?? EMPTY) as unknown as readonly ModelSpec<TApi>[];
+ }
+diff --git a/packages/catalog/src/provider-models/descriptors.ts b/packages/catalog/src/provider-models/descriptors.ts
+index 4a6d617e..105b20c1 100644
+--- a/packages/catalog/src/provider-models/descriptors.ts
++++ b/packages/catalog/src/provider-models/descriptors.ts
+@@ -93,6 +93,7 @@ import {
+ 	devinModelManagerOptions,
+ 	factoryDroidModelManagerOptions,
+ 	gitLabDuoWorkflowModelManagerOptions,
++	googleAiPlanModelManagerOptions,
+ 	liquidModelManagerOptions,
+ 	localModelManagerOptions,
+ 	naceModelManagerOptions,
+@@ -132,6 +133,7 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
+ 	"gitlab-duo-agent": config => gitLabDuoWorkflowModelManagerOptions(config),
+ 	"gmi-cloud": config => gmiCloudModelManagerOptions(config),
+ 	google: config => googleModelManagerOptions(config),
++	"google-ai-plan": () => googleAiPlanModelManagerOptions(),
+ 	"google-vertex": config => googleVertexModelManagerOptions(config),
+ 	groq: config => groqModelManagerOptions(config),
+ 	helmcode: config => helmcodeModelManagerOptions(config),
+diff --git a/packages/catalog/src/provider-models/special.ts b/packages/catalog/src/provider-models/special.ts
+index bd1fde9b..12dfa1c8 100644
+--- a/packages/catalog/src/provider-models/special.ts
++++ b/packages/catalog/src/provider-models/special.ts
+@@ -1,6 +1,7 @@
+-import { logger, once } from "@oh-my-pi/pi-utils";
++import { $env, logger, once } from "@oh-my-pi/pi-utils";
+ import { buildModel } from "../build";
+ import { apiRouteFor } from "../compat/behavior";
++import { GOOGLE_AI_PLAN, GOOGLE_AI_PLAN_BASE_URL_ENV } from "../compat/google-ai-plan";
+ import { providerEntry, seedModels } from "../compat/providers";
+ import { type CodexModelDiscoveryResult, fetchCodexModels } from "../discovery/codex";
+ import type { DevinModelDiscoveryOptions } from "../discovery/devin";
+@@ -427,6 +428,21 @@ export function localModelManagerOptions(): ModelManagerOptions<"local-inference
+ 	};
+ }
+ 
++/**
++ * Google AI plan: the per-user quota method serves a fixed roster and has no
++ * model-listing call, so the authored rows are the catalog. The override env
++ * aims them at a proxy or a stand-in endpoint.
++ */
++export function googleAiPlanModelManagerOptions(): ModelManagerOptions<"google-interactions"> {
++	const baseUrl = $env[GOOGLE_AI_PLAN_BASE_URL_ENV]?.trim();
++	const rows = seedModels<"google-interactions">(GOOGLE_AI_PLAN);
++	return {
++		providerId: GOOGLE_AI_PLAN,
++		cacheProviderId: resolveModelCacheProviderId(GOOGLE_AI_PLAN),
++		staticModels: baseUrl ? rows.map(row => ({ ...row, baseUrl })) : rows,
++	};
++}
++
+ export function webModelManagerOptions(): ModelManagerOptions<"web-search"> {
+ 	return {
+ 		providerId: "web",
+diff --git a/packages/catalog/test/google-ai-plan-provider.test.ts b/packages/catalog/test/google-ai-plan-provider.test.ts
+new file mode 100644
+index 00000000..288a6a23
+--- /dev/null
++++ b/packages/catalog/test/google-ai-plan-provider.test.ts
+@@ -0,0 +1,75 @@
++import { afterEach, describe, expect, it } from "bun:test";
++import { Effort } from "../src/effort";
++import { authPolicyFor } from "../src/compat/auth";
++import { GOOGLE_AI_PLAN_BASE_URL, GOOGLE_AI_PLAN_BASE_URL_ENV } from "../src/compat/google-ai-plan";
++import { providerEntry, seedModels } from "../src/compat/providers";
++import { googleAiPlanModelManagerOptions } from "../src/provider-models/special";
++
++afterEach(() => {
++	delete Bun.env[GOOGLE_AI_PLAN_BASE_URL_ENV];
++});
++
++describe("google-ai-plan catalog entry", () => {
++	it("serves its roster on the per-user quota transport, with each model's own thinking ladder", () => {
++		const rows = seedModels("google-ai-plan");
++
++		expect(rows.map(row => row.id)).toEqual([
++			"gemini-4-neon",
++			"gemini-4-hydrogen",
++			"gemini-4-carbon",
++			"gemini-3.5-flash-lite",
++		]);
++		expect(new Set(rows.map(row => row.api))).toEqual(new Set(["google-interactions"]));
++		// The plan covers the turn, so a cost report must not price it.
++		expect(rows.every(row => row.cost.input === 0 && row.cost.output === 0)).toBe(true);
++		// Carbon has no xhigh and Flash-Lite starts at minimal: asking for a level
++		// the model does not serve is a 400 from Google.
++		const ladder = (id: string) => rows.find(row => row.id === id)?.thinking;
++		expect(ladder("gemini-4-neon")).toEqual({
++			mode: "google-level",
++			efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
++			defaultLevel: Effort.High,
++		});
++		expect(ladder("gemini-4-carbon")).toEqual({
++			mode: "google-level",
++			efforts: [Effort.Low, Effort.Medium, Effort.High],
++			defaultLevel: Effort.Medium,
++		});
++		expect(ladder("gemini-3.5-flash-lite")).toEqual({
++			mode: "google-level",
++			efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
++			defaultLevel: Effort.Medium,
++		});
++	});
++
++	it("keeps the entry a selectable provider with a default model and a bearer env fallback", () => {
++		const entry = providerEntry("google-ai-plan");
++
++		expect(entry?.defaultModel).toBe("gemini-4-neon");
++		expect(entry?.envVars).toEqual(["OMP_GOOGLE_AI_PLAN_TOKEN"]);
++		// Rows are runtime-only: nothing regenerates the bundled catalog for them.
++		expect(entry?.seed?.bundle).toBe("never");
++	});
++
++	it("carries a login and the scope a grant must hold to serve requests", () => {
++		const policy = authPolicyFor("google-ai-plan");
++
++		expect(policy?.login).toEqual({ kind: "custom", hook: "google-ai-plan" });
++		expect(policy?.refresh).toEqual({ kind: "hook", hook: "google-ai-plan" });
++		expect(policy?.requiredScope).toBe("https://www.googleapis.com/auth/generative-language.peruserquota");
++	});
++});
++
++describe("google-ai-plan model manager", () => {
++	it("sends turns to Google unless the override env names another endpoint", () => {
++		expect(googleAiPlanModelManagerOptions().staticModels?.map(model => model.baseUrl)).toEqual(
++			Array(4).fill(GOOGLE_AI_PLAN_BASE_URL),
++		);
++
++		Bun.env[GOOGLE_AI_PLAN_BASE_URL_ENV] = "http://127.0.0.1:8099/v1beta";
++
++		expect(googleAiPlanModelManagerOptions().staticModels?.map(model => model.baseUrl)).toEqual(
++			Array(4).fill("http://127.0.0.1:8099/v1beta"),
++		);
++	});
++});
