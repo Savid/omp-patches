@@ -16,8 +16,11 @@ over, or what that cost.
 each: who sent it, the model and credential that answered, its stop reason,
 tokens and cost, the gateway session with how the request found its retained
 state (`client-key`, `history` with the messages appended since, or `new`),
-and the conversation as the client names it (Amp's `x-amp-thread-id`, Claude
-Code's `x-claude-code-session-id`). It is a ring of 10,000 records in memory,
+and the conversation as the client names it: Amp's `x-amp-thread-id`; Claude
+Code's `x-claude-code-session-id`, or the session id in an Anthropic body's
+`metadata.user_id` when the header is missing; Codex's `session_id` header
+(or `prompt_cache_key`), only from a request whose `originator` or user agent
+says it is Codex's, since the header names are generic. It is a ring of 10,000 records in memory,
 read by cursor (`after`, `limit`); `oldestSeq` shows records a reader missed and
 `bootId` a restart. Like `/v1/usage`, scoped client tokens cannot read it.
 
@@ -34,17 +37,17 @@ Requests are unchanged.
 Upstream-Status: Pending
 ---
  packages/ai/src/auth-gateway/dispatch.ts      |   2 +
- packages/ai/src/auth-gateway/http.ts          |  32 +++
+ packages/ai/src/auth-gateway/http.ts          |  78 ++++++
  packages/ai/src/auth-gateway/index.ts         |   1 +
- packages/ai/src/auth-gateway/request-log.ts   | 152 +++++++++++++
- packages/ai/src/auth-gateway/server.ts        | 128 ++++++++++-
+ packages/ai/src/auth-gateway/request-log.ts   | 152 +++++++++++
+ packages/ai/src/auth-gateway/server.ts        | 128 +++++++++-
  packages/ai/src/auth-gateway/session-state.ts |  36 ++-
- .../ai/src/providers/anthropic-threads.ts     |  86 ++++++++
- packages/ai/src/providers/anthropic.ts        |  51 ++++-
- ...anthropic-message-thread-decisions.test.ts | 105 +++++++++
- .../ai/test/auth-gateway-request-log.test.ts  | 208 ++++++++++++++++++
- .../auth-gateway-session-state-found.test.ts  |  52 +++++
- 11 files changed, 836 insertions(+), 17 deletions(-)
+ .../ai/src/providers/anthropic-threads.ts     |  86 +++++++
+ packages/ai/src/providers/anthropic.ts        |  51 +++-
+ ...anthropic-message-thread-decisions.test.ts | 105 ++++++++
+ .../ai/test/auth-gateway-request-log.test.ts  | 239 ++++++++++++++++++
+ .../auth-gateway-session-state-found.test.ts  |  52 ++++
+ 11 files changed, 913 insertions(+), 17 deletions(-)
  create mode 100644 packages/ai/src/auth-gateway/request-log.ts
  create mode 100644 packages/ai/test/anthropic-message-thread-decisions.test.ts
  create mode 100644 packages/ai/test/auth-gateway-request-log.test.ts
@@ -64,16 +67,16 @@ index 7d50375a..87723dea 100644
  
  /** The route options a request's credential lookups read. */
 diff --git a/packages/ai/src/auth-gateway/http.ts b/packages/ai/src/auth-gateway/http.ts
-index 0e42457f..d033d5f6 100644
+index 0e42457f..515d8862 100644
 --- a/packages/ai/src/auth-gateway/http.ts
 +++ b/packages/ai/src/auth-gateway/http.ts
-@@ -307,6 +307,38 @@ export function resolveClientIdentity(headers: Headers): ClientUsageIdentity {
+@@ -307,6 +307,84 @@ export function resolveClientIdentity(headers: Headers): ClientUsageIdentity {
  	return { installId, hostname: read("x-omp-hostname"), app: app ?? "gateway" };
  }
  
-+/** The conversation a client says a request belongs to, in a header of its own. */
++/** The conversation a client says a request belongs to. */
 +export interface ClientThread {
-+	/** Which client's header named it: `amp` or `claude-code`. */
++	/** Which client named it: `amp`, `claude-code` or `codex`. */
 +	source: string;
 +	id: string;
 +}
@@ -84,21 +87,67 @@ index 0e42457f..d033d5f6 100644
 +	["x-claude-code-session-id", "claude-code"],
 +];
 +
++/**
++ * Headers Codex sends its conversation id in. codex-rs sends `session_id` and
++ * `conversation_id` with the same id; the names are generic, so they only
++ * count from a request that says it is Codex's.
++ */
++const CODEX_THREAD_HEADERS: readonly string[] = ["session_id", "session-id", "conversation_id", "thread-id"];
++
 +/** Visible ASCII only, and short: the id is held in memory and served back as-is. */
 +const THREAD_ID = /^[\x21-\x7e]{1,128}$/;
 +
++/** A client-supplied id as a thread of `source`, or undefined when it is missing or not short visible ASCII. */
++function threadOf(source: string, value: unknown): ClientThread | undefined {
++	if (typeof value !== "string") return undefined;
++	const id = value.trim();
++	return id && THREAD_ID.test(id) ? { source, id } : undefined;
++}
++
 +/**
-+ * Resolve the conversation a request belongs to, as its client names it: Amp's
-+ * thread id or Claude Code's session id. The gateway's own session id is
-+ * derived from the request and changes when a conversation starts over; this
-+ * one does not, so it is what ties a conversation's requests together for
-+ * usage. An id that is not short visible ASCII is ignored: any caller can set
-+ * these headers, and the id is served back on `/v1/usage/requests`.
++ * Whether a request comes from Codex: codex-rs names itself in `originator`
++ * (`codex_cli_rs`, `codex_exec`, `codex_vscode`, ...) and in its user agent.
 + */
-+export function resolveClientThread(headers: Headers): ClientThread | undefined {
++function isCodexRequest(headers: Headers): boolean {
++	const originator = headers.get("originator")?.trim().toLowerCase() ?? "";
++	const agent = headers.get("user-agent")?.trim().toLowerCase() ?? "";
++	return originator.startsWith("codex") || agent.startsWith("codex");
++}
++
++/**
++ * Resolve the conversation a request belongs to, as its client names it. The
++ * gateway's own session id is derived from the request and changes when a
++ * conversation starts over; this one does not, so it is what ties a
++ * conversation's requests together for usage. First that names one wins:
++ *   1. Amp's `x-amp-thread-id`
++ *   2. Claude Code's `x-claude-code-session-id`
++ *   3. From Codex (see {@link isCodexRequest}): its `session_id` /
++ *      `conversation_id` header, else the body's `prompt_cache_key`, which
++ *      codex-rs sets to the same id
++ *   4. The session id in an Anthropic body's `metadata.user_id`, as Claude
++ *      Code and the Agent SDK send it (also when the header is missing), as
++ *      `claude-code`
++ * An id that is not short visible ASCII is ignored: any caller can set these,
++ * and the id is served back on `/v1/usage/requests`.
++ */
++export function resolveClientThread(headers: Headers, body?: unknown): ClientThread | undefined {
 +	for (const [header, source] of THREAD_HEADERS) {
-+		const id = headers.get(header)?.trim();
-+		if (id && THREAD_ID.test(id)) return { source, id };
++		const thread = threadOf(source, headers.get(header));
++		if (thread) return thread;
++	}
++	const root = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : undefined;
++	if (isCodexRequest(headers)) {
++		for (const header of CODEX_THREAD_HEADERS) {
++			const thread = threadOf("codex", headers.get(header));
++			if (thread) return thread;
++		}
++		const thread = threadOf("codex", root?.prompt_cache_key);
++		if (thread) return thread;
++	}
++	const metadata = root?.metadata;
++	if (metadata !== null && typeof metadata === "object") {
++		const userId = (metadata as Record<string, unknown>).user_id;
++		return threadOf("claude-code", extractClaudeMetadataSessionId(userId));
 +	}
 +	return undefined;
 +}
@@ -277,7 +326,7 @@ index 00000000..74a02265
 +	};
 +}
 diff --git a/packages/ai/src/auth-gateway/server.ts b/packages/ai/src/auth-gateway/server.ts
-index 79bb5e37..baa3e7fb 100644
+index 79bb5e37..b078d4b7 100644
 --- a/packages/ai/src/auth-gateway/server.ts
 +++ b/packages/ai/src/auth-gateway/server.ts
 @@ -11,6 +11,7 @@
@@ -433,7 +482,7 @@ index 79bb5e37..baa3e7fb 100644
  	const kindRejection = chatRouteRejection(model);
  	if (kindRejection) return route.module.formatError(400, "invalid_request_error", kindRejection);
  	const client = resolveClientIdentity(req.headers);
-+	const thread = resolveClientThread(req.headers);
++	const thread = resolveClientThread(req.headers, body);
  
  	// Parse the wire-format request BEFORE resolving the credential so we
  	// have a stable per-conversation `sessionId` to thread into AuthStorage.
@@ -1007,10 +1056,10 @@ index 00000000..fd4afaf9
 +});
 diff --git a/packages/ai/test/auth-gateway-request-log.test.ts b/packages/ai/test/auth-gateway-request-log.test.ts
 new file mode 100644
-index 00000000..52298457
+index 00000000..edabba72
 --- /dev/null
 +++ b/packages/ai/test/auth-gateway-request-log.test.ts
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,239 @@
 +/**
 + * `GET /v1/usage/requests`: one record per finished chat request, with the
 + * conversation it belongs to, read by cursor.
@@ -1102,6 +1151,37 @@ index 00000000..52298457
 +			id: "abc",
 +		});
 +		expect(resolveClientThread(new Headers())).toBeUndefined();
++	});
++
++	it("takes Codex's conversation id from a request that says it is Codex's", () => {
++		const codex = { originator: "codex_cli_rs", session_id: "0199a1b2-c3d4", conversation_id: "0199a1b2-c3d4" };
++		expect(resolveClientThread(new Headers(codex))).toEqual({ source: "codex", id: "0199a1b2-c3d4" });
++		// By its user agent too, and from the body's prompt_cache_key when no header names it.
++		expect(
++			resolveClientThread(new Headers({ "user-agent": "codex_exec/0.98.0 (Linux)" }), {
++				prompt_cache_key: "0199-cache",
++			}),
++		).toEqual({ source: "codex", id: "0199-cache" });
++		// The header names are generic: from anyone else they name no thread.
++		expect(resolveClientThread(new Headers({ session_id: "s-1" }), { prompt_cache_key: "k" })).toBeUndefined();
++	});
++
++	it("takes Claude Code's session id from the body's metadata when the header is missing", () => {
++		const cloaked = {
++			metadata: {
++				user_id: `user_${"a".repeat(64)}_account_1b5f213f-434f-4835-a5e2-562f9e812b2b_session_9f1c2d3e-0000-4000-8000-000000000001`,
++			},
++		};
++		expect(resolveClientThread(new Headers(), cloaked)).toEqual({
++			source: "claude-code",
++			id: "9f1c2d3e-0000-4000-8000-000000000001",
++		});
++		const json = { metadata: { user_id: JSON.stringify({ device_id: "d", session_id: "sess-42" }) } };
++		expect(resolveClientThread(new Headers(), json)).toEqual({ source: "claude-code", id: "sess-42" });
++		// The header wins over the body, and Amp's over both.
++		expect(resolveClientThread(new Headers({ "x-claude-code-session-id": "sess-h" }), json)?.id).toBe("sess-h");
++		expect(resolveClientThread(new Headers({ "x-amp-thread-id": AMP_THREAD }), json)?.source).toBe("amp");
++		expect(resolveClientThread(new Headers(), { metadata: { user_id: "plain" } })).toBeUndefined();
 +	});
 +
 +	it("ignores an id that is not short visible ASCII", () => {
