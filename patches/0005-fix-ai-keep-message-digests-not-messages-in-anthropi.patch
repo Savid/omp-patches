@@ -23,13 +23,13 @@ exactly the conversations it did before at a few dozen bytes a message.
 Upstream-Status: Pending
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../ai/src/providers/anthropic-threads.ts     |  74 +++++++----
+ .../ai/src/providers/anthropic-threads.ts     |  78 +++++++-----
  .../anthropic-message-thread-anchors.test.ts  | 118 ++++++++++++++++++
- 2 files changed, 166 insertions(+), 26 deletions(-)
+ 2 files changed, 168 insertions(+), 28 deletions(-)
  create mode 100644 packages/ai/test/anthropic-message-thread-anchors.test.ts
 
 diff --git a/packages/ai/src/providers/anthropic-threads.ts b/packages/ai/src/providers/anthropic-threads.ts
-index 2274f425..1f79e564 100644
+index d6e25f97..ec4f095e 100644
 --- a/packages/ai/src/providers/anthropic-threads.ts
 +++ b/packages/ai/src/providers/anthropic-threads.ts
 @@ -91,8 +91,14 @@ export interface AnthropicThreadChain {
@@ -49,7 +49,7 @@ index 2274f425..1f79e564 100644
  	/** Fixed and create-only fields of the thread; any change starts a new thread. */
  	fingerprint: ThreadFingerprint;
  	/** When the response was stored (`Date.now()`). */
-@@ -190,6 +196,8 @@ export class AnthropicThreadTurn {
+@@ -193,6 +199,8 @@ export class AnthropicThreadTurn {
  				params: MessageCreateParamsStreaming;
  				betaHeader: string;
  				fingerprint: ThreadFingerprint;
@@ -58,7 +58,7 @@ index 2274f425..1f79e564 100644
  				request: AnthropicThreadRequest;
  		  }
  		| undefined;
-@@ -217,19 +225,20 @@ export class AnthropicThreadTurn {
+@@ -220,19 +228,20 @@ export class AnthropicThreadTurn {
  		if (planned?.params === params && planned.betaHeader === betaHeader) return planned.request;
  
  		const fingerprint = fingerprintOf(params, betaHeader);
@@ -81,16 +81,23 @@ index 2274f425..1f79e564 100644
  				thread: { type: "continue", previous_message_id: anchor.messageId },
  			};
  			if (!this.#resendSystemAndTools) {
-@@ -240,7 +249,7 @@ export class AnthropicThreadTurn {
- 		} else {
- 			request = { kind: "create", body: { ...params, thread: { type: "create" } } };
+@@ -250,12 +259,12 @@ export class AnthropicThreadTurn {
+ 			const messages =
+ 				previous &&
+ 				Bun.deepEquals(previous.fingerprint, fingerprint) &&
+-				extendsConversation(params.messages, previous.messages)
+-					? bridgeBreakpoints(params, previous.messages.length)
++				extendsConversation(digests, previous.digests)
++					? bridgeBreakpoints(params, previous.digests.length)
+ 					: params.messages;
+ 			request = { kind: "create", body: { ...params, messages, thread: { type: "create" } } };
  		}
 -		this.#planned = { params, betaHeader, fingerprint, request };
 +		this.#planned = { params, betaHeader, fingerprint, digests, request };
  		return request;
  	}
  
-@@ -303,7 +312,7 @@ export class AnthropicThreadTurn {
+@@ -317,7 +326,7 @@ export class AnthropicThreadTurn {
  		if (planned.request.kind === "continue" || !this.#forceCreate) this.#chain.refusedContinues = 0;
  		this.#chain.anchor = stored && {
  			messageId: stored.messageId,
@@ -99,7 +106,7 @@ index 2274f425..1f79e564 100644
  			fingerprint: planned.fingerprint,
  			storedAt: now,
  		};
-@@ -358,31 +367,44 @@ function threadErrorCode(error: unknown): string | undefined {
+@@ -372,31 +381,44 @@ function threadErrorCode(error: unknown): string | undefined {
  	return THREAD_ERROR_TEXT.test(message) ? "thread_invalid_request" : undefined;
  }
  

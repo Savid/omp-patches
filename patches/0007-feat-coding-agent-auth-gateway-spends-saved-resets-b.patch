@@ -31,7 +31,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 packages/coding-agent/test/reset-salvage.test.ts
 
 diff --git a/packages/coding-agent/src/cli/auth-gateway-cli.ts b/packages/coding-agent/src/cli/auth-gateway-cli.ts
-index d129a8cc..fcee55a1 100644
+index bf6852f4..bf143b4c 100644
 --- a/packages/coding-agent/src/cli/auth-gateway-cli.ts
 +++ b/packages/coding-agent/src/cli/auth-gateway-cli.ts
 @@ -56,6 +56,7 @@ import {
@@ -40,9 +40,9 @@ index d129a8cc..fcee55a1 100644
  } from "../session/auth-broker-config";
 +import { resetSalvageProviders, startResetSalvage } from "../session/reset-salvage";
  import { GATEWAY_MODEL_KINDS, runAuthGatewayStdio } from "./auth-gateway-stdio";
- import { generateToken, readTokenFile, writeTokenFile } from "./token-file";
- 
-@@ -456,6 +457,13 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+ import { untilShutdownSignal } from "./shutdown-signal";
+ import { generateToken, printTokenFile, readTokenFile, writeTokenFile } from "./token-file";
+@@ -464,6 +465,13 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
  	}
  	process.stdout.write(`upstream broker: ${brokerConfig.url}\n`);
  
@@ -56,7 +56,7 @@ index d129a8cc..fcee55a1 100644
  	// `serve` is long-lived: rebuild the catalog periodically so models
  	// discovered after boot (for providers we already hold credentials for)
  	// become routable without a restart. A failed rebuild keeps serving the
-@@ -507,6 +515,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+@@ -515,6 +523,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
  		clearInterval(catalogRefresh);
  		clearInterval(credentialSync);
  		clearInterval(clientsReload);

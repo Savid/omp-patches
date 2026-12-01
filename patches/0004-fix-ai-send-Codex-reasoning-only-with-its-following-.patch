@@ -55,7 +55,7 @@ index 99325411..96a0b446 100644
   *   server-side workflow plus socket, and the switch happens *inside* the
   *   request that may still be resuming it. Tearing it down here would abort the
 diff --git a/packages/ai/src/providers/openai-codex-responses.ts b/packages/ai/src/providers/openai-codex-responses.ts
-index ff8d541f..e6cf7c06 100644
+index 4dbd6af4..965fff7d 100644
 --- a/packages/ai/src/providers/openai-codex-responses.ts
 +++ b/packages/ai/src/providers/openai-codex-responses.ts
 @@ -99,6 +99,11 @@ import {
@@ -69,8 +69,8 @@ index ff8d541f..e6cf7c06 100644
 +} from "./openai-codex/replayed-reasoning";
  import { CodexApiError } from "./openai-codex/response-handler";
  import { getCodexAttestationHeader } from "./openai-codex-attestation";
- export { createOpenAICodexCompactionRequestContext } from "./openai-codex-compaction";
-@@ -143,6 +148,7 @@ import {
+ import { applyFinalizeResult, stampStreamTiming } from "./assistant-stream";
+@@ -144,6 +149,7 @@ import {
  	convertResponsesAssistantMessage,
  	convertResponsesInputContent,
  	createSequentialCutoffSummaryState,
@@ -78,7 +78,7 @@ index ff8d541f..e6cf7c06 100644
  	encodeResponsesToolCallId,
  	encodeTextSignatureV1,
  	escapeReplayedControlTokens,
-@@ -454,6 +460,8 @@ export interface CodexProviderSessionState extends ProviderSessionState {
+@@ -459,6 +465,8 @@ export interface CodexProviderSessionState extends ProviderSessionState {
  	metadataSessions: Map<string, CodexMetadataSessionState>;
  	/** `configuration_update` effort baselines, keyed by model + session. */
  	effortControls: Map<string, OpenAIEffortControlState<ReasoningConfig["effort"]>>;
@@ -87,7 +87,7 @@ index ff8d541f..e6cf7c06 100644
  }
  
  /** Request classification encoded in Codex turn metadata. */
-@@ -1306,6 +1314,7 @@ function createCodexRequestContext(
+@@ -1297,6 +1305,7 @@ function createCodexRequestContext(
  	};
  
  	const providerSessionState = getCodexProviderSessionState(options?.providerSessionState);
@@ -95,7 +95,7 @@ index ff8d541f..e6cf7c06 100644
  	const isolatedTransportState =
  		contextOptions.isolateCompactionTransport && options?.codexCompaction
  			? createCodexProviderSessionState()
-@@ -1550,11 +1559,25 @@ async function openInitialCodexEventStream(
+@@ -1541,11 +1550,25 @@ async function openInitialCodexEventStream(
  	} else if (websocketState) {
  		releaseIdleCodexWebSocket(websocketState);
  	}
@@ -126,7 +126,7 @@ index ff8d541f..e6cf7c06 100644
  	}
  }
  
-@@ -2735,6 +2758,9 @@ class CodexStreamProcessor {
+@@ -2687,6 +2710,9 @@ class CodexStreamProcessor {
  		if (await this.#tryDropRejectedAccessPrograms(error)) {
  			return true;
  		}
@@ -136,7 +136,7 @@ index ff8d541f..e6cf7c06 100644
  		if (await this.#tryRecoverWhitespaceToolCallLoop(error)) {
  			return true;
  		}
-@@ -2913,6 +2939,33 @@ class CodexStreamProcessor {
+@@ -2865,6 +2891,33 @@ class CodexStreamProcessor {
  		) {
  			return false;
  		}
@@ -170,7 +170,7 @@ index ff8d541f..e6cf7c06 100644
  		this.#closeOpenBlocksForReplay();
  		const websocketState = this.requestContext.websocketState;
  		if (websocketState) resetCodexWebSocketAppendState(websocketState);
-@@ -2925,7 +2978,6 @@ class CodexStreamProcessor {
+@@ -2877,7 +2930,6 @@ class CodexStreamProcessor {
  		} else {
  			await this.#reopenSseStream(websocketState);
  		}
@@ -178,7 +178,7 @@ index ff8d541f..e6cf7c06 100644
  	}
  
  	/**
-@@ -4530,7 +4582,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
+@@ -4478,7 +4530,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
  		msgIndex += 1;
  	}
  
@@ -329,10 +329,10 @@ index 15fc52fb..23f92b2c 100644
  					}
  				}
 diff --git a/packages/ai/src/providers/openai-shared.ts b/packages/ai/src/providers/openai-shared.ts
-index affd0410..21b8d0f8 100644
+index 8e090d3a..bbacefdc 100644
 --- a/packages/ai/src/providers/openai-shared.ts
 +++ b/packages/ai/src/providers/openai-shared.ts
-@@ -2729,6 +2729,29 @@ function isResponsesAssistantTurnBoundary(item: ResponseInput[number]): boolean
+@@ -2745,6 +2745,29 @@ function isResponsesAssistantTurnBoundary(item: ResponseInput[number]): boolean
  	return "role" in item && item.role !== "assistant";
  }
  

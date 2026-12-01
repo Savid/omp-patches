@@ -28,20 +28,21 @@ falls on a message an earlier request already anchored as its tail.
 Upstream-Status: Pending
 Amp-Thread-ID: https://ampcode.com/threads/T-01a21294-5968-75ff-96f8-d8cf54ca52a8
 ---
- packages/ai/src/providers/anthropic.ts        |  58 +++++++-
+ packages/ai/src/providers/anthropic.ts        |  52 ++++++-
  ...nthropic-left-out-thinking-caching.test.ts | 138 ++++++++++++++++++
- 2 files changed, 193 insertions(+), 3 deletions(-)
+ 2 files changed, 188 insertions(+), 2 deletions(-)
  create mode 100644 packages/ai/test/anthropic-left-out-thinking-caching.test.ts
 
 diff --git a/packages/ai/src/providers/anthropic.ts b/packages/ai/src/providers/anthropic.ts
-index 838b56e6..f0884fd1 100644
+index 7a8b2660..f4b1dbf6 100644
 --- a/packages/ai/src/providers/anthropic.ts
 +++ b/packages/ai/src/providers/anthropic.ts
-@@ -4582,6 +4582,49 @@ function applyCacheControlToMessage(message: MessageParam, cacheControl: Anthrop
- 	return false;
- }
+@@ -3237,8 +3237,54 @@ const ANTHROPIC_MAX_BREAKPOINTS = 4;
+ const ANTHROPIC_DECIMATION_INTERVAL = 15;
  
-+/**
+ /**
+- * Spend the breakpoints the head left on the message tail: newest message, every
+- * 15th conversational turn, the newest before a per-call/turn-scoped mark, then the second-newest.
 + * The message to anchor when a request keeps thinking only in its newest
 + * thinking assistant turn and leaves it out of the turns before, or -1.
 + *
@@ -84,38 +85,22 @@ index 838b56e6..f0884fd1 100644
 +	return -1;
 +}
 +
++/**
++ * Spend the breakpoints the head left on the message tail: newest message, the
++ * message before the newest assistant turn that keeps its thinking when older
++ * turns' thinking is left out (see `leftOutThinkingAnchor`), every 15th
++ * conversational turn, the newest before a per-call/turn-scoped mark, then the
++ * second-newest.
+  */
  function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?: AnthropicCacheControl): void {
  	if (!cacheControl) return;
- 
-@@ -4667,11 +4710,13 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
- 	//
- 	// Priority order:
- 	// 1. Most recent trailing message
--	// 2. Latest decimation checkpoints (newest first) to maintain stable long-context anchors
--	// 3. Newest message at or before the first per-call/turn-scoped mark, so a
-+	// 2. The message before the newest assistant turn that keeps its thinking,
-+	//    when older turns' thinking is left out (see `leftOutThinkingAnchor`)
-+	// 3. Latest decimation checkpoints (newest first) to maintain stable long-context anchors
-+	// 4. Newest message at or before the first per-call/turn-scoped mark, so a
- 	//    volatile interior message costs only its own re-billed bytes instead
- 	//    of invalidating the whole reusable prefix behind it
--	// 4. Second trailing message
-+	// 5. Second trailing message
- 	//
- 	// Count only successful block decorations toward the message budget so an uncacheable
- 	// block (such as a thinking-only assistant) does not silently consume a breakpoint.
-@@ -4682,6 +4727,13 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
- 			appliedCount++;
+@@ -3287,6 +3333,8 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
  		}
- 	}
+ 	};
+ 	if (trailingCandidates.length > 0) decorate(trailingCandidates[0]);
 +	const thinkingAnchor = leftOutThinkingAnchor(params.messages, messageEnd);
-+	if (thinkingAnchor !== -1 && appliedCount < messageBudget) {
-+		const message = params.messages[thinkingAnchor];
-+		if (message && applyCacheControlToMessage(message, cacheControl)) {
-+			appliedCount++;
-+		}
-+	}
- 	// Stable historical decimation checkpoint every 15 user turns (15th, 30th, 45th...)
++	if (thinkingAnchor !== -1) decorate(thinkingAnchor);
+ 	// Checkpoints are generated newest-first on demand; re-decorating a message is a no-op.
  	if (stableUserTurns >= ANTHROPIC_DECIMATION_INTERVAL) {
  		let turnsSinceCheckpoint = stableUserTurns % ANTHROPIC_DECIMATION_INTERVAL;
 diff --git a/packages/ai/test/anthropic-left-out-thinking-caching.test.ts b/packages/ai/test/anthropic-left-out-thinking-caching.test.ts
