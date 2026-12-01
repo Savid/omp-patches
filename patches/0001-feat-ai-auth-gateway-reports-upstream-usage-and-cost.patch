@@ -13,7 +13,7 @@ Upstream-Status: Pending
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../providers/anthropic-messages-server.ts    |  22 +-
- packages/ai/src/providers/anthropic.ts        |   2 +
+ packages/ai/src/providers/anthropic.ts        |   3 +
  .../providers/openai-chat-server-schema.ts    |   3 +
  .../ai/src/providers/openai-chat-server.ts    | 121 ++++++++++-
  .../src/providers/openai-responses-server.ts  |  25 ++-
@@ -27,7 +27,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../src/modes/rpc/wire/content.ts             |   3 +
  .../src/modes/rpc/wire/rpc-wire.generated.ts  |   3 +
  .../src/modes/rpc/wire/rpc-wire.schema.json   |   9 +
- 15 files changed, 412 insertions(+), 15 deletions(-)
+ 15 files changed, 413 insertions(+), 15 deletions(-)
  create mode 100644 packages/ai/test/auth-gateway-usage-reporting.test.ts
 
 diff --git a/packages/ai/src/providers/anthropic-messages-server.ts b/packages/ai/src/providers/anthropic-messages-server.ts
@@ -91,25 +91,26 @@ index f81b9fb9..6802c6b8 100644
  }
  
 diff --git a/packages/ai/src/providers/anthropic.ts b/packages/ai/src/providers/anthropic.ts
-index 8202b192..838b56e6 100644
+index cc6da2be..7a8b2660 100644
 --- a/packages/ai/src/providers/anthropic.ts
 +++ b/packages/ai/src/providers/anthropic.ts
-@@ -2990,6 +2990,7 @@ const streamAnthropicOnce = (
- 								output.usage.output = startUsage.output_tokens || 0;
- 								output.usage.cacheRead = startUsage.cache_read_input_tokens || 0;
- 								output.usage.cacheWrite = startUsage.cache_creation_input_tokens || 0;
-+								if (startUsage.cache_creation_input_tokens != null) output.usage.cacheWriteReported = true;
- 								const compacted = applyCompactionIterationUsage(output.usage, startUsage);
- 								output.usage.totalTokens =
- 									output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
-@@ -3365,6 +3366,7 @@ const streamAnthropicOnce = (
+@@ -824,6 +824,8 @@ function setAnthropicUsageCounts(usage: Usage, source: AnthropicWireUsage): void
+ 	usage.output = source.output_tokens || 0;
+ 	usage.cacheRead = source.cache_read_input_tokens || 0;
+ 	usage.cacheWrite = source.cache_creation_input_tokens || 0;
++	// Distinguish a reported zero from an absent count, so the gateway forwards the zero.
++	if (source.cache_creation_input_tokens != null) usage.cacheWriteReported = true;
+ }
+ 
+ function sumUsageTokens(usage: Usage): void {
+@@ -2439,6 +2441,7 @@ const streamAnthropicOnce = (
  								}
  								if (deltaUsage.cache_creation_input_tokens != null) {
  									output.usage.cacheWrite = deltaUsage.cache_creation_input_tokens;
 +									output.usage.cacheWriteReported = true;
  								}
- 								applyAnthropicUsageExtras(output.usage, deltaUsage);
- 								const compacted = applyCompactionIterationUsage(output.usage, deltaUsage);
+ 								applyWireUsage(deltaUsage);
+ 							}
 diff --git a/packages/ai/src/providers/openai-chat-server-schema.ts b/packages/ai/src/providers/openai-chat-server-schema.ts
 index 79bd7100..4bc65ea9 100644
 --- a/packages/ai/src/providers/openai-chat-server-schema.ts
@@ -403,10 +404,10 @@ index 4cfc7ab8..3d4f25f4 100644
  }
  
 diff --git a/packages/ai/src/providers/openai-shared.ts b/packages/ai/src/providers/openai-shared.ts
-index 219ecb5a..affd0410 100644
+index 9b76e582..8e090d3a 100644
 --- a/packages/ai/src/providers/openai-shared.ts
 +++ b/packages/ai/src/providers/openai-shared.ts
-@@ -494,7 +494,8 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
+@@ -501,7 +501,8 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
  	// carries the provider spend. Both are real charges, so add them (verified
  	// live 2026-10-02: openrouter/openai/gpt-6.1-sol returned `cost: 0,
  	// is_byok: true, cost_details.upstream_inference_cost: 6.6e-05`).
@@ -416,7 +417,7 @@ index 219ecb5a..affd0410 100644
  		const details = Reflect.get(rawUsage, "cost_details");
  		const upstreamCost =
  			typeof details === "object" && details !== null ? Reflect.get(details, "upstream_inference_cost") : undefined;
-@@ -502,6 +503,7 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
+@@ -509,6 +510,7 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
  			const creditsCharge =
  				typeof reportedCost === "number" && Number.isFinite(reportedCost) && reportedCost >= 0 ? reportedCost : 0;
  			reportedCost = creditsCharge + upstreamCost;
@@ -424,7 +425,7 @@ index 219ecb5a..affd0410 100644
  		}
  	}
  	if (typeof reportedCost !== "number" || !Number.isFinite(reportedCost) || reportedCost < 0) return;
-@@ -521,6 +523,16 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
+@@ -528,6 +530,16 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
  		usage.cost.cacheWrite = 0;
  	}
  	usage.cost.total = reportedCost;
@@ -441,7 +442,7 @@ index 219ecb5a..affd0410 100644
  }
  
  export interface OpenAIUsageAccountingInput {
-@@ -540,6 +552,7 @@ export interface OpenAIUsageAccounting {
+@@ -547,6 +559,7 @@ export interface OpenAIUsageAccounting {
  	cacheWrite: number;
  	totalTokens: number;
  	reasoningTokens?: number;
@@ -449,7 +450,7 @@ index 219ecb5a..affd0410 100644
  	orchestration?: Usage["orchestration"];
  }
  
-@@ -560,6 +573,7 @@ export function calculateOpenAIUsageAccounting(accounting: OpenAIUsageAccounting
+@@ -567,6 +580,7 @@ export function calculateOpenAIUsageAccounting(accounting: OpenAIUsageAccounting
  		cacheWrite,
  		totalTokens: input + accounting.outputTokens + accounting.cachedTokens + cacheWrite,
  		...(accounting.reasoningTokens > 0 ? { reasoningTokens: accounting.reasoningTokens } : {}),
@@ -470,48 +471,48 @@ index de5bd4f3..2c35cbe5 100644
  	};
  }
 diff --git a/packages/ai/test/auth-gateway-anthropic-messages.test.ts b/packages/ai/test/auth-gateway-anthropic-messages.test.ts
-index 7adfb617..ea4cc0a0 100644
+index 36623166..49583d91 100644
 --- a/packages/ai/test/auth-gateway-anthropic-messages.test.ts
 +++ b/packages/ai/test/auth-gateway-anthropic-messages.test.ts
-@@ -129,7 +129,9 @@ describe("anthropic-messages parseRequest", () => {
+@@ -80,7 +80,9 @@ describe("anthropic-messages parseRequest", () => {
+ 		});
  
- 		expect(parsed.modelId).toBe("claude-opus-4-7");
- 		expect(parsed.stream).toBe(false);
+ 		expect(parsed).toMatchObject({ modelId: "claude-opus-4-7", stream: false });
 -		expect(parsed.context.systemPrompt).toEqual(["You are X\n\nBe brief."]);
 +		// Blocks stay separate: upstreams read a block starting with
 +		// `x-anthropic-billing-header:` as metadata, so merging would drop the prompt.
 +		expect(parsed.context.systemPrompt).toEqual(["You are X", "Be brief."]);
- 		expect(parsed.options.maxOutputTokens).toBe(1024);
- 		expect(parsed.options.temperature).toBe(0.2);
- 		expect(parsed.options.topP).toBe(0.9);
+ 		expect(parsed.options).toMatchObject({
+ 			maxOutputTokens: 1024,
+ 			temperature: 0.2,
 diff --git a/packages/ai/test/auth-gateway-openai-chat.test.ts b/packages/ai/test/auth-gateway-openai-chat.test.ts
-index 85839a30..9cbf1738 100644
+index 36fb3570..3100ca9b 100644
 --- a/packages/ai/test/auth-gateway-openai-chat.test.ts
 +++ b/packages/ai/test/auth-gateway-openai-chat.test.ts
-@@ -450,7 +450,8 @@ describe("auth-gateway openai-chat: encodeResponse", () => {
- 
- 		expect(out.usage).toEqual({
- 			prompt_tokens: 20,
--			prompt_tokens_details: { cached_tokens: 4 },
-+			// Cache writes are reported whenever the upstream reported one.
-+			prompt_tokens_details: { cached_tokens: 4, cache_write_tokens: 6 },
- 			completion_tokens: 20,
- 			total_tokens: 40,
- 		});
+@@ -269,7 +269,8 @@ describe("auth-gateway openai-chat: encodeResponse", () => {
+ 			],
+ 			usage: {
+ 				prompt_tokens: 20,
+-				prompt_tokens_details: { cached_tokens: 4 },
++				// Cache writes are reported whenever the upstream reported one.
++				prompt_tokens_details: { cached_tokens: 4, cache_write_tokens: 6 },
+ 				completion_tokens: 20,
+ 				total_tokens: 40,
+ 			},
 diff --git a/packages/ai/test/auth-gateway-openai-responses.test.ts b/packages/ai/test/auth-gateway-openai-responses.test.ts
-index b3b8e8ff..4b9a8a0a 100644
+index 5021fbc7..862d530b 100644
 --- a/packages/ai/test/auth-gateway-openai-responses.test.ts
 +++ b/packages/ai/test/auth-gateway-openai-responses.test.ts
-@@ -1020,7 +1020,8 @@ describe("openai-responses encodeResponse", () => {
- 
- 		expect(body.usage).toEqual({
- 			input_tokens: 20,
--			input_tokens_details: { cached_tokens: 4 },
-+			// Cache writes are reported whenever the upstream reported one.
-+			input_tokens_details: { cached_tokens: 4, cache_write_tokens: 6 },
- 			output_tokens: 20,
- 			output_tokens_details: { reasoning_tokens: 5 },
- 			total_tokens: 40,
+@@ -662,7 +662,8 @@ describe("openai-responses encodeResponse", () => {
+ 			created_at: 1_700_000_000,
+ 			usage: {
+ 				input_tokens: 20,
+-				input_tokens_details: { cached_tokens: 4 },
++				// Cache writes are reported whenever the upstream reported one.
++				input_tokens_details: { cached_tokens: 4, cache_write_tokens: 6 },
+ 				output_tokens: 20,
+ 				output_tokens_details: { reasoning_tokens: 5 },
+ 				total_tokens: 40,
 diff --git a/packages/ai/test/auth-gateway-usage-reporting.test.ts b/packages/ai/test/auth-gateway-usage-reporting.test.ts
 new file mode 100644
 index 00000000..ab978a4f
@@ -715,7 +716,7 @@ index 00000000..ab978a4f
 +	});
 +});
 diff --git a/packages/catalog/src/types.ts b/packages/catalog/src/types.ts
-index 9d643e1c..d3475b52 100644
+index 1a69ee51..c3e00c2f 100644
 --- a/packages/catalog/src/types.ts
 +++ b/packages/catalog/src/types.ts
 @@ -298,6 +298,21 @@ export interface Usage {
@@ -755,7 +756,7 @@ index e9c8562f..4b8becbf 100644
  		"cttl?": JSON_OBJECT,
  		"server?": JSON_OBJECT,
 diff --git a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
-index ab1a050b..f01853de 100644
+index 6657f219..7e7d7be0 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
 +++ b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
 @@ -85,6 +85,9 @@ export interface Usage {
@@ -769,7 +770,7 @@ index ab1a050b..f01853de 100644
  	cttl?: Record<string, unknown>;
  	server?: Record<string, unknown>;
 diff --git a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
-index c56aa3ae..9bd81269 100644
+index d1bcc0c7..8f9f8b35 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
 +++ b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
 @@ -1183,6 +1183,15 @@
@@ -789,4 +790,4 @@ index c56aa3ae..9bd81269 100644
  					"type": "object",
  					"properties": {},
 
-base-commit: 828ffec8b1250c7da95df78d6ce27857ae9a8df7
+base-commit: b28a3d938dfc2dc51a94c4e068e7f5041f77379a

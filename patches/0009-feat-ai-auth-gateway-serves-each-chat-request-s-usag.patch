@@ -1,0 +1,1279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Davis <1709934+Savid@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 01:36:46 +1000
+Subject: [PATCH] feat(ai): auth gateway serves each chat request's usage by
+ conversation
+
+The broker's per-client usage adds traffic up by client, app and provider, so
+it cannot say which conversation spent it, or why one wrote a burst of cache.
+A message-thread create uploads the whole conversation, and the cache entries
+its thread's continues wrote are not read by it: through the auth gateway an
+Amp thread of about 470k tokens wrote close to 500k tokens to the cache every
+one to two minutes for an hour, and nothing said why its thread kept starting
+over, or what that cost.
+
+`GET /v1/usage/requests` serves the gateway's recent chat requests, one record
+each: who sent it, the model and credential that answered, its stop reason,
+tokens and cost, the gateway session with how the request found its retained
+state (`client-key`, `history` with the messages appended since, or `new`),
+and the conversation as the client names it (Amp's `x-amp-thread-id`, Claude
+Code's `x-claude-code-session-id`). It is a ring of 10,000 records in memory,
+read by cursor (`after`, `limit`); `oldestSeq` shows records a reader missed and
+`bootId` a restart. Like `/v1/usage`, scoped client tokens cannot read it.
+
+The `auth-gateway request` log line carries the same session and thread
+fields, and the number of sessions retained. The Anthropic provider logs each
+turn's thread decision at debug: a continue with what it appends; a create
+with its reason (no anchor, replay, expired, changed fields, or the message
+the history diverged at); or no thread, and why. It also logs why a finished
+turn was not stored as continuable, and the dropped-thinking lines carry the
+session id.
+
+Requests are unchanged.
+
+Upstream-Status: Pending
+---
+ packages/ai/src/auth-gateway/dispatch.ts      |   2 +
+ packages/ai/src/auth-gateway/http.ts          |  32 +++
+ packages/ai/src/auth-gateway/index.ts         |   1 +
+ packages/ai/src/auth-gateway/request-log.ts   | 152 +++++++++++++
+ packages/ai/src/auth-gateway/server.ts        | 128 ++++++++++-
+ packages/ai/src/auth-gateway/session-state.ts |  36 ++-
+ .../ai/src/providers/anthropic-threads.ts     |  86 ++++++++
+ packages/ai/src/providers/anthropic.ts        |  51 ++++-
+ ...anthropic-message-thread-decisions.test.ts | 105 +++++++++
+ .../ai/test/auth-gateway-request-log.test.ts  | 208 ++++++++++++++++++
+ .../auth-gateway-session-state-found.test.ts  |  52 +++++
+ 11 files changed, 836 insertions(+), 17 deletions(-)
+ create mode 100644 packages/ai/src/auth-gateway/request-log.ts
+ create mode 100644 packages/ai/test/anthropic-message-thread-decisions.test.ts
+ create mode 100644 packages/ai/test/auth-gateway-request-log.test.ts
+ create mode 100644 packages/ai/test/auth-gateway-session-state-found.test.ts
+
+diff --git a/packages/ai/src/auth-gateway/dispatch.ts b/packages/ai/src/auth-gateway/dispatch.ts
+index 7d50375a..87723dea 100644
+--- a/packages/ai/src/auth-gateway/dispatch.ts
++++ b/packages/ai/src/auth-gateway/dispatch.ts
+@@ -72,6 +72,8 @@ export interface AuthGatewayRouteOptions {
+ 	 * lookup below resolves under its {@link AuthGatewayClientScope.credentialSessionId}.
+ 	 */
+ 	client?: AuthGatewayClientScope;
++	/** Chat requests `/v1/usage/requests` holds; defaults to `AUTH_GATEWAY_REQUEST_LOG_CAPACITY`. */
++	requestLogCapacity?: number;
+ }
+ 
+ /** The route options a request's credential lookups read. */
+diff --git a/packages/ai/src/auth-gateway/http.ts b/packages/ai/src/auth-gateway/http.ts
+index 0e42457f..d033d5f6 100644
+--- a/packages/ai/src/auth-gateway/http.ts
++++ b/packages/ai/src/auth-gateway/http.ts
+@@ -307,6 +307,38 @@ export function resolveClientIdentity(headers: Headers): ClientUsageIdentity {
+ 	return { installId, hostname: read("x-omp-hostname"), app: app ?? "gateway" };
+ }
+ 
++/** The conversation a client says a request belongs to, in a header of its own. */
++export interface ClientThread {
++	/** Which client's header named it: `amp` or `claude-code`. */
++	source: string;
++	id: string;
++}
++
++/** Headers that name the sender's own conversation, by the client that sends each. */
++const THREAD_HEADERS: ReadonlyArray<readonly [header: string, source: string]> = [
++	["x-amp-thread-id", "amp"],
++	["x-claude-code-session-id", "claude-code"],
++];
++
++/** Visible ASCII only, and short: the id is held in memory and served back as-is. */
++const THREAD_ID = /^[\x21-\x7e]{1,128}$/;
++
++/**
++ * Resolve the conversation a request belongs to, as its client names it: Amp's
++ * thread id or Claude Code's session id. The gateway's own session id is
++ * derived from the request and changes when a conversation starts over; this
++ * one does not, so it is what ties a conversation's requests together for
++ * usage. An id that is not short visible ASCII is ignored: any caller can set
++ * these headers, and the id is served back on `/v1/usage/requests`.
++ */
++export function resolveClientThread(headers: Headers): ClientThread | undefined {
++	for (const [header, source] of THREAD_HEADERS) {
++		const id = headers.get(header)?.trim();
++		if (id && THREAD_ID.test(id)) return { source, id };
++	}
++	return undefined;
++}
++
+ /**
+  * Priority order for resolving a client-supplied prompt-cache identity. The
+  * first non-empty value wins. When none are present, the gateway derives a
+diff --git a/packages/ai/src/auth-gateway/index.ts b/packages/ai/src/auth-gateway/index.ts
+index beb110d4..eb21f257 100644
+--- a/packages/ai/src/auth-gateway/index.ts
++++ b/packages/ai/src/auth-gateway/index.ts
+@@ -1,6 +1,7 @@
+ export * from "./clients";
+ export * from "./dispatch";
+ export * from "./http";
++export * from "./request-log";
+ export * from "./session-state";
+ export * from "./stdio";
+ export * from "./server";
+diff --git a/packages/ai/src/auth-gateway/request-log.ts b/packages/ai/src/auth-gateway/request-log.ts
+new file mode 100644
+index 00000000..74a02265
+--- /dev/null
++++ b/packages/ai/src/auth-gateway/request-log.ts
+@@ -0,0 +1,152 @@
++/**
++ * The auth-gateway's recent chat requests, served on `GET /v1/usage/requests`.
++ *
++ * The broker's `/v1/usage/clients` adds usage up by client, app and provider,
++ * so it cannot say which conversation spent it, or which request wrote a burst
++ * of cache. This log keeps one record per finished chat request: who sent it,
++ * the conversation it belongs to (the client's own thread id and the gateway's
++ * session, with how the gateway found that session), and what it used.
++ *
++ * It is a bounded ring in memory, read by cursor. A reader keeps the last `seq`
++ * it saw and asks for what came after; `oldestSeq` says when records it never
++ * read have been dropped, and `bootId` changes when the gateway restarts and
++ * numbering starts over.
++ */
++
++import type { StopReason, Usage } from "../types";
++import type { ClientUsageIdentity } from "../usage";
++import type { ClientThread } from "./http";
++import type { AuthGatewaySessionStateLease } from "./session-state";
++
++/** Records kept by default: about a day of steady agent traffic, a few MB. */
++export const AUTH_GATEWAY_REQUEST_LOG_CAPACITY = 10_000;
++
++/** Records one read returns when it does not ask for a number. */
++export const AUTH_GATEWAY_REQUEST_LOG_DEFAULT_LIMIT = 1_000;
++
++/** Records one read returns at most. */
++export const AUTH_GATEWAY_REQUEST_LOG_MAX_LIMIT = 5_000;
++
++/** Token counts of one request, as `Usage` reports them. */
++export interface AuthGatewayRequestTokens {
++	input: number;
++	output: number;
++	cacheRead: number;
++	cacheWrite: number;
++}
++
++/** One finished chat request. */
++export interface AuthGatewayRequestRecord {
++	/** Position in this gateway's log, from 1; only grows until the gateway restarts. */
++	seq: number;
++	/** The `x-request-id` the gateway answered the request with. */
++	requestId: string;
++	/** When the gateway received it, epoch ms. */
++	startedAt: number;
++	/** When its answer finished, epoch ms. */
++	finishedAt: number;
++	/** The wire it came in on: `anthropic-messages`, `openai-chat`, `openai-responses` or `pi-native`. */
++	format: string;
++	stream: boolean;
++	/** The usage-attribution identity the broker records it under. */
++	client: ClientUsageIdentity;
++	/** The scoped gateway client whose token sent it, if any. */
++	scopedClient?: string;
++	/** The model the client asked for. */
++	requestedModel: string;
++	provider: string;
++	model: string;
++	/** The stored credential that answered, after any in-request switch. */
++	credentialId?: number;
++	stopReason: StopReason;
++	usage: AuthGatewayRequestTokens;
++	costUsd: number;
++	/** The gateway's session: its id, how the request found it, and how many messages it carried past it. */
++	session: { id: string; found: AuthGatewaySessionStateLease["found"]; appended: number };
++	/** The conversation as the client names it, when it sent a thread header. */
++	thread?: ClientThread;
++}
++
++/** `GET /v1/usage/requests` response. */
++export interface AuthGatewayRequestLogPage {
++	generatedAt: number;
++	/** Changes when the gateway restarts; a reader then starts again from no cursor. */
++	bootId: string;
++	/** The oldest `seq` still held, or 0 when none is. A reader whose cursor is below `oldestSeq - 1` missed records. */
++	oldestSeq: number;
++	/** The newest `seq` recorded, or 0 when none is. */
++	latestSeq: number;
++	/** Records after the cursor, oldest first. */
++	requests: AuthGatewayRequestRecord[];
++}
++
++/** Token counts out of a request's `Usage`. */
++export function requestTokens(usage: Usage): AuthGatewayRequestTokens {
++	return { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite };
++}
++
++/** A bounded, cursor-read log of finished chat requests, owned by one gateway router. */
++export class AuthGatewayRequestLog {
++	readonly bootId = crypto.randomUUID();
++	readonly #capacity: number;
++	readonly #ring: (AuthGatewayRequestRecord | undefined)[];
++	/** `seq` of the newest record; the next one gets `#latest + 1`. */
++	#latest = 0;
++
++	constructor(capacity: number = AUTH_GATEWAY_REQUEST_LOG_CAPACITY) {
++		if (!Number.isInteger(capacity) || capacity < 1) throw new TypeError("capacity must be a positive integer");
++		this.#capacity = capacity;
++		this.#ring = Array.from({ length: capacity });
++	}
++
++	/** Append one finished request; the oldest record goes when the log is full. */
++	record(entry: Omit<AuthGatewayRequestRecord, "seq">): AuthGatewayRequestRecord {
++		const record = { seq: ++this.#latest, ...entry };
++		this.#ring[record.seq % this.#capacity] = record;
++		return record;
++	}
++
++	/** The oldest `seq` still held, or 0 when the log is empty. */
++	get oldestSeq(): number {
++		if (this.#latest === 0) return 0;
++		return Math.max(1, this.#latest - this.#capacity + 1);
++	}
++
++	/**
++	 * Records with `seq` above `after`, oldest first, at most `limit` of them.
++	 * Without `after`, from the oldest record held. A cursor above `latestSeq`
++	 * (one from before a restart) reads nothing; the reader tells by `bootId`.
++	 */
++	read(after = 0, limit = AUTH_GATEWAY_REQUEST_LOG_DEFAULT_LIMIT): AuthGatewayRequestLogPage {
++		const oldestSeq = this.oldestSeq;
++		const requests: AuthGatewayRequestRecord[] = [];
++		const first = Math.max(after + 1, oldestSeq === 0 ? 1 : oldestSeq);
++		const last = Math.min(this.#latest, first + Math.max(0, limit) - 1);
++		for (let seq = first; seq <= last; seq++) {
++			const record = this.#ring[seq % this.#capacity];
++			if (record) requests.push(record);
++		}
++		return { generatedAt: Date.now(), bootId: this.bootId, oldestSeq, latestSeq: this.#latest, requests };
++	}
++}
++
++/**
++ * Parse `after` and `limit` from a `/v1/usage/requests` query. Either may be
++ * absent; a present one must be a non-negative integer (and `limit` at least
++ * 1). `limit` is capped at {@link AUTH_GATEWAY_REQUEST_LOG_MAX_LIMIT}.
++ */
++export function parseRequestLogQuery(params: URLSearchParams): { after: number; limit: number } | { error: string } {
++	const read = (name: string): number | undefined | null => {
++		const raw = params.get(name);
++		if (raw === null) return undefined;
++		return /^\d{1,15}$/.test(raw) ? Number(raw) : null;
++	};
++	const after = read("after");
++	if (after === null) return { error: "after must be a non-negative integer" };
++	const limit = read("limit");
++	if (limit === null || limit === 0) return { error: "limit must be a positive integer" };
++	return {
++		after: after ?? 0,
++		limit: Math.min(limit ?? AUTH_GATEWAY_REQUEST_LOG_DEFAULT_LIMIT, AUTH_GATEWAY_REQUEST_LOG_MAX_LIMIT),
++	};
++}
+diff --git a/packages/ai/src/auth-gateway/server.ts b/packages/ai/src/auth-gateway/server.ts
+index 79bb5e37..baa3e7fb 100644
+--- a/packages/ai/src/auth-gateway/server.ts
++++ b/packages/ai/src/auth-gateway/server.ts
+@@ -11,6 +11,7 @@
+  * Endpoints:
+  *   GET  /healthz                          → unauth; ok + version
+  *   GET  /v1/usage                         → aggregated provider usage (5-min per-credential cache via AuthStorage)
++ *   GET  /v1/usage/requests                → recent chat requests: usage by session and client thread (request-log.ts)
+  *   GET  /v1/credentials/check             → per-credential auth probe (diagnose 401s in a multi-account pool)
+  *   GET  /v1/models                        → list known models from the registry
+  *   GET  /v1/pi/models                     → the same catalog as pi-native model specs (pi-native clients' rosters)
+@@ -68,8 +69,11 @@ import {
+ 	noStoreErrorResponse,
+ 	readBearerToken,
+ 	resolveClientIdentity,
++	resolveClientThread,
++	type ClientThread,
+ 	withCors,
+ } from "./http";
++import { AuthGatewayRequestLog, parseRequestLogQuery, requestTokens } from "./request-log";
+ import { handleEmbeddings } from "./routes/embeddings";
+ import { handleImageEdits, handleImageGenerations } from "./routes/images";
+ import { handleRerank } from "./routes/rerank";
+@@ -320,6 +324,60 @@ interface GatewayTurnWire {
+ 	encodeStream: (events: AssistantMessageEventStream, control: AuthGatewayStreamControl) => ReadableStream<Uint8Array>;
+ }
+ 
++/**
++ * Where a request sits among the gateway's conversations, for the
++ * `auth-gateway request` log line: its session id (the client's key or the
++ * derived one), how it found its retained state, how many conversations the
++ * gateway holds, and the client's own thread id when it sent one. A request
++ * that finds no retained state starts its message thread over and uploads its
++ * whole history, so these fields are what tie a cache-write spike to its
++ * conversation.
++ */
++function sessionLogFields(turn: GatewayTurn): Record<string, string | number> {
++	const { lease, thread } = turn;
++	const fields: Record<string, string | number> = {
++		sessionId: turn.sessionId,
++		sessionState: lease.found,
++		retainedSessions: turn.sessionStates.size,
++	};
++	if (lease.appended > 0) fields.sessionAppended = lease.appended;
++	if (thread) {
++		fields.threadSource = thread.source;
++		fields.threadId = thread.id;
++	}
++	return fields;
++}
++
++/**
++ * Record a turn that reached `streamSimple` / `completeSimple` on
++ * `/v1/usage/requests`, once it finished. Without a message the call threw: it
++ * is recorded as aborted when the client had gone, as an error otherwise, with
++ * no usage.
++ */
++function recordGatewayTurn(turn: GatewayTurn, message: AssistantMessage | undefined, aborted: boolean): void {
++	const { lease, model } = turn;
++	const scopedClient = turn.bootOpts.client?.name;
++	const { credentialId } = turn.answeredBy;
++	turn.requestLog.record({
++		requestId: turn.requestId,
++		startedAt: Math.round(performance.timeOrigin + turn.startedAt),
++		finishedAt: Date.now(),
++		format: turn.wire.label,
++		stream: turn.stream,
++		client: turn.client,
++		...(scopedClient === undefined ? {} : { scopedClient }),
++		requestedModel: turn.modelId,
++		provider: model.provider,
++		model: model.id,
++		...(credentialId === undefined ? {} : { credentialId }),
++		stopReason: message?.stopReason ?? (aborted ? "aborted" : "error"),
++		usage: message ? requestTokens(message.usage) : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++		costUsd: message?.usage.cost.total ?? 0,
++		session: { id: turn.sessionId, found: lease.found, appended: lease.appended },
++		...(turn.thread ? { thread: turn.thread } : {}),
++	});
++}
++
+ /** A resolved chat turn: credential, provider-state lease and stream options already in place. */
+ interface GatewayTurn {
+ 	bootOpts: AuthGatewayRouteOptions;
+@@ -336,6 +394,14 @@ interface GatewayTurn {
+ 	startedAt: number;
+ 	peer: string;
+ 	wire: GatewayTurnWire;
++	/** The gateway session id: the client's key or the derived one. */
++	sessionId: string;
++	sessionStates: AuthGatewaySessionStateStore;
++	/** The conversation as the client names it, when it sent a thread header. */
++	thread: ClientThread | undefined;
++	requestLog: AuthGatewayRequestLog;
++	/** The credential that answers; the key resolver moves it on an in-request switch. */
++	answeredBy: { credentialId: number | undefined };
+ }
+ 
+ /**
+@@ -356,12 +422,20 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
+ 		stream: turn.stream,
+ 		peer,
+ 		...gatewayRequestLogFields(bootOpts, turn.apiKey),
++		...sessionLogFields(turn),
+ 	});
+ 
+ 	if (!turn.stream) {
+ 		try {
+ 			if (controller.signal.aborted) return aborted();
+-			const message = await completeSimple(model, context, streamOpts);
++			let message: AssistantMessage;
++			try {
++				message = await completeSimple(model, context, streamOpts);
++			} catch (error) {
++				recordGatewayTurn(turn, undefined, controller.signal.aborted);
++				throw error;
++			}
++			recordGatewayTurn(turn, message, false);
+ 			recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined);
+ 			if (message.stopReason === "aborted" || message.stopReason === "error") {
+ 				const errorMessage =
+@@ -412,6 +486,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
+ 			if (controller.signal.aborted) return aborted();
+ 			events = streamSimple(model, context, streamOpts);
+ 		} catch (error) {
++			recordGatewayTurn(turn, undefined, false);
+ 			const classified = classifyGatewayError(error);
+ 			logger.warn("auth-gateway streamSimple threw", { format: wire.label, error: classified.message, peer });
+ 			return wire.errorResponse(classified.status, classified.type, classified.message);
+@@ -419,8 +494,12 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
+ 		if (controller.signal.aborted) return aborted();
+ 		void events
+ 			.result()
+-			.then(message =>
+-				recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined),
++			.then(
++				message => {
++					recordGatewayTurn(turn, message, false);
++					recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined);
++				},
++				() => recordGatewayTurn(turn, undefined, controller.signal.aborted),
+ 			)
+ 			.catch(() => {})
+ 			.finally(settle);
+@@ -458,6 +537,7 @@ async function handleFormatEndpoint(
+ 	req: Request,
+ 	peer: string,
+ 	sessionStates: AuthGatewaySessionStateStore,
++	requestLog: AuthGatewayRequestLog,
+ ): Promise<Response> {
+ 	const begun = await beginGatewayJsonRequest(req, route.module.formatError);
+ 	if (begun instanceof Response) return begun;
+@@ -481,6 +561,7 @@ async function handleFormatEndpoint(
+ 	const kindRejection = chatRouteRejection(model);
+ 	if (kindRejection) return route.module.formatError(400, "invalid_request_error", kindRejection);
+ 	const client = resolveClientIdentity(req.headers);
++	const thread = resolveClientThread(req.headers);
+ 
+ 	// Parse the wire-format request BEFORE resolving the credential so we
+ 	// have a stable per-conversation `sessionId` to thread into AuthStorage.
+@@ -565,6 +646,7 @@ async function handleFormatEndpoint(
+ 		client: bootOpts.client?.name,
+ 	});
+ 	streamOpts.providerSessionState = lease.states;
++	const answeredBy = { credentialId: apiKey.credentialId };
+ 	streamOpts.apiKey = buildGatewayApiKeyResolver(
+ 		bootOpts,
+ 		model,
+@@ -573,7 +655,10 @@ async function handleFormatEndpoint(
+ 		controller.signal,
+ 		route.label,
+ 		peer,
+-		resolved => lease.updateAccount(resolveGatewayAccount(resolved)),
++		resolved => {
++			lease.updateAccount(resolveGatewayAccount(resolved));
++			answeredBy.credentialId = resolved.credentialId;
++		},
+ 	);
+ 
+ 	return runGatewayTurn({
+@@ -590,6 +675,11 @@ async function handleFormatEndpoint(
+ 		requestId,
+ 		startedAt,
+ 		peer,
++		sessionId,
++		sessionStates,
++		thread,
++		requestLog,
++		answeredBy,
+ 		wire: {
+ 			label: route.label,
+ 			errorResponse: route.module.formatError,
+@@ -618,6 +708,7 @@ async function handlePiNative(
+ 	req: Request,
+ 	peer: string,
+ 	sessionStates: AuthGatewaySessionStateStore,
++	requestLog: AuthGatewayRequestLog,
+ ): Promise<Response> {
+ 	const begun = await beginGatewayJsonRequest(req, noStoreErrorResponse);
+ 	if (begun instanceof Response) return begun;
+@@ -639,6 +730,7 @@ async function handlePiNative(
+ 	const kindRejection = chatRouteRejection(model);
+ 	if (kindRejection) return noStoreErrorResponse(400, "invalid_request_error", kindRejection);
+ 	const client = resolveClientIdentity(req.headers);
++	const thread = resolveClientThread(req.headers);
+ 	// Pi-native already parsed `streamOpts.sessionId` (when set by the
+ 	// client); fall back to the derived key so credential-stickiness lines
+ 	// up with cache-prefix stickiness — same identity used for both means
+@@ -684,6 +776,7 @@ async function handlePiNative(
+ 	};
+ 	normalizeGatewayThinking(model, streamOpts);
+ 	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
++	const answeredBy = { credentialId: apiKey.credentialId };
+ 	streamOpts.apiKey = buildGatewayApiKeyResolver(
+ 		bootOpts,
+ 		model,
+@@ -692,7 +785,10 @@ async function handlePiNative(
+ 		controller.signal,
+ 		"pi-native",
+ 		peer,
+-		resolved => lease.updateAccount(resolveGatewayAccount(resolved)),
++		resolved => {
++			lease.updateAccount(resolveGatewayAccount(resolved));
++			answeredBy.credentialId = resolved.credentialId;
++		},
+ 	);
+ 	if (model.compat && "supportsSamplingParams" in model.compat && model.compat.supportsSamplingParams === false) {
+ 		delete streamOpts.temperature;
+@@ -721,6 +817,11 @@ async function handlePiNative(
+ 		requestId,
+ 		startedAt,
+ 		peer,
++		sessionId,
++		sessionStates,
++		thread,
++		requestLog,
++		answeredBy,
+ 		wire: {
+ 			label: "pi-native",
+ 			errorResponse: noStoreErrorResponse,
+@@ -830,6 +931,7 @@ const VIDEO_JOB_PATH = /^\/v1\/videos\/([^/]+)(\/content)?$/;
+ // Dynamic video IDs and unknown paths may carry credentials.
+ const LOGGABLE_PATHS: Record<string, true> = {
+ 	"/v1/usage": true,
++	"/v1/usage/requests": true,
+ 	"/v1/credentials/check": true,
+ 	"/v1/pi/stream": true,
+ 	"/v1/systemone": true,
+@@ -867,7 +969,7 @@ export interface AuthGatewayRouter {
+ 	close(): void;
+ }
+ 
+-/** Why a scoped client cannot read `/v1/usage` or `/v1/credentials/check`: both cover every account the gateway holds. */
++/** Why a scoped client cannot read `/v1/usage`, `/v1/usage/requests` or `/v1/credentials/check`: each covers every account or client the gateway serves. */
+ const GATEWAY_WIDE_ROUTE = "client tokens cannot read gateway-wide usage or credential health";
+ 
+ /**
+@@ -898,6 +1000,7 @@ function scopeRouteOptions(opts: AuthGatewayRouteOptions, client: AuthGatewayCli
+  */
+ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): AuthGatewayRouter {
+ 	const sessionStates = new AuthGatewaySessionStateStore();
++	const requestLog = new AuthGatewayRequestLog(hostOpts.requestLogCapacity);
+ 	const route = async (req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response> => {
+ 		const pathname = new URL(req.url).pathname;
+ 		const opts = client ? scopeRouteOptions(hostOpts, client) : hostOpts;
+@@ -910,6 +1013,15 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
+ 				return await handleUsage(opts, req.signal);
+ 			}
+ 
++			// Recent chat requests, one record each, read by cursor. Covers every
++			// client's traffic, so a scoped client cannot read it.
++			if (req.method === "GET" && pathname === "/v1/usage/requests") {
++				if (client) return json(403, { error: GATEWAY_WIDE_ROUTE });
++				const query = parseRequestLogQuery(new URL(req.url).searchParams);
++				if ("error" in query) return json(400, { error: query.error });
++				return json(200, requestLog.read(query.after, query.limit));
++			}
++
+ 			// Per-credential auth probe — diagnoses which row in a multi-account
+ 			// pool is producing 401s. Aggregated `/v1/usage` silently drops failed
+ 			// credentials, so we need a separate endpoint that captures errors.
+@@ -921,13 +1033,13 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
+ 			// Provider-format dispatch.
+ 			const formatRoute = FORMAT_ROUTES[pathname];
+ 			if (formatRoute && req.method === "POST") {
+-				return await handleFormatEndpoint(formatRoute, opts, req, peer, sessionStates);
++				return await handleFormatEndpoint(formatRoute, opts, req, peer, sessionStates, requestLog);
+ 			}
+ 
+ 			// Pi-native fast path. Same auth + provider plumbing as the
+ 			// foreign-wire routes, just without the wire-format translation.
+ 			if (req.method === "POST" && pathname === "/v1/pi/stream") {
+-				return await handlePiNative(opts, req, peer, sessionStates);
++				return await handlePiNative(opts, req, peer, sessionStates, requestLog);
+ 			}
+ 
+ 			// TypeSafe System One judgments (jev). TypeSafe SDKs and omp's own
+diff --git a/packages/ai/src/auth-gateway/session-state.ts b/packages/ai/src/auth-gateway/session-state.ts
+index e427ae1c..c5bd4ac3 100644
+--- a/packages/ai/src/auth-gateway/session-state.ts
++++ b/packages/ai/src/auth-gateway/session-state.ts
+@@ -51,6 +51,18 @@ type SessionDisposeReason = "evict" | "shutdown";
+ export interface AuthGatewaySessionStateLease {
+ 	/** The map to hand to `streamSimple` as `providerSessionState`. */
+ 	readonly states: Map<string, ProviderSessionState>;
++	/**
++	 * How the request found its entry, for the request log: by the client's
++	 * key, by a retained history this request extends, or not at all (a new
++	 * entry, so every lesson and any message thread starts over).
++	 */
++	readonly found: "client-key" | "history" | "new";
++	/**
++	 * For `history`, how many messages this request carries past the retained
++	 * one's history: 2 for the next turn of a tool loop, more when requests of
++	 * the conversation were missed. 0 otherwise.
++	 */
++	readonly appended: number;
+ 	/** Reset account-scoped records if an in-request auth retry switches accounts. */
+ 	updateAccount(account: string): void;
+ 	/** Give up this request's claim. Idempotent. */
+@@ -284,10 +296,16 @@ export class AuthGatewaySessionStateStore {
+ 	 * evicted.
+ 	 */
+ 	acquire(request: AuthGatewaySessionStateRequest): AuthGatewaySessionStateLease {
+-		const session = this.#claim(sessionKeys(request), request.account);
++		const { session, found, appended } = this.#claim(
++			sessionKeys(request),
++			request.account,
++			request.clientKey !== undefined,
++		);
+ 		let released = false;
+ 		return {
+ 			states: session.states,
++			found,
++			appended,
+ 			updateAccount: (account: string): void => {
+ 				if (session.account === account) return;
+ 				resetAccountScopedProviderSessionState(session.states);
+@@ -319,9 +337,13 @@ export class AuthGatewaySessionStateStore {
+ 	 * entry belongs to the request that just created it, and is not a candidate
+ 	 * for making room for itself.
+ 	 */
+-	#claim(keys: readonly string[], account: string): RetainedSession {
++	#claim(
++		keys: readonly string[],
++		account: string,
++		byClientKey: boolean,
++	): { session: RetainedSession; found: AuthGatewaySessionStateLease["found"]; appended: number } {
+ 		const key = keys[0] ?? "";
+-		for (const candidate of keys) {
++		for (const [index, candidate] of keys.entries()) {
+ 			const session = this.#sessions.get(candidate);
+ 			if (session === undefined) continue;
+ 			// Re-insert at the tail for recency, under this request's own key so
+@@ -336,12 +358,16 @@ export class AuthGatewaySessionStateStore {
+ 				resetAccountScopedProviderSessionState(session.states);
+ 				session.account = account;
+ 			}
+-			return session;
++			// Keys run from this request's whole history backwards, one message
++			// at a time, so a candidate's index is how many messages it lacks.
++			return byClientKey
++				? { session, found: "client-key", appended: 0 }
++				: { session, found: "history", appended: index };
+ 		}
+ 		const created: RetainedSession = { key, states: new Map(), account, leases: 1 };
+ 		this.#sessions.set(key, created);
+ 		this.#evict();
+-		return created;
++		return { session: created, found: "new", appended: 0 };
+ 	}
+ 
+ 	/**
+diff --git a/packages/ai/src/providers/anthropic-threads.ts b/packages/ai/src/providers/anthropic-threads.ts
+index ec4f095e..cbfe3c55 100644
+--- a/packages/ai/src/providers/anthropic-threads.ts
++++ b/packages/ai/src/providers/anthropic-threads.ts
+@@ -122,6 +122,38 @@ export interface AnthropicThreadRequest {
+ 	body: MessageCreateParamsStreaming;
+ }
+ 
++/**
++ * Why {@link AnthropicThreadTurn.plan} shaped a request as it did, for the log.
++ * A create uploads the whole conversation, and the cache entries a thread's
++ * continues wrote are not read by it, so its reason is what explains a
++ * cache-write spike on a long conversation.
++ */
++export type AnthropicThreadDecision =
++	| {
++			kind: "none";
++			/** This call dropped its thread, the session's chain is disabled, or the body cannot be threaded. */
++			reason: "unthreaded" | "disabled" | "unthreadable";
++	  }
++	| { kind: "continue"; messages: number; appended: number; anchorAgeMs: number }
++	| {
++			kind: "create";
++			/**
++			 * `no-anchor`: no stored response to continue (a new session, or the last
++			 * turn was not stored or did not settle); `replay`: the server refused
++			 * this call's continue; `expired`: the stored response is past the reuse
++			 * window; `fields-changed`: a fixed field differs; `diverged`: the
++			 * messages do not extend the held conversation.
++			 */
++			reason: "no-anchor" | "replay" | "expired" | "fields-changed" | "diverged";
++			messages: number;
++			anchorAgeMs?: number;
++			/** Fixed fields that differ from the anchor's, for `fields-changed`. */
++			fields?: string[];
++			/** Messages the server holds, and the first one this request does not repeat, for `diverged`. */
++			held?: number;
++			divergedAt?: number;
++	  };
++
+ /**
+  * What the provider does with a request the server refused for a thread
+  * reason: `replay` resends it as a create, `unthreaded` resends it without
+@@ -204,6 +236,10 @@ export class AnthropicThreadTurn {
+ 				request: AnthropicThreadRequest;
+ 		  }
+ 		| undefined;
++	/** Why the latest {@link plan} shaped its request so, until {@link takeDecision} reports it. */
++	#decision: AnthropicThreadDecision | undefined;
++	/** The decision last reported, so a retry rung that plans the same way logs nothing new. */
++	#reported: string | undefined;
+ 
+ 	constructor(chain: AnthropicThreadChain, options: { resendSystemAndTools: boolean }) {
+ 		this.#chain = chain;
+@@ -222,6 +258,10 @@ export class AnthropicThreadTurn {
+ 	): AnthropicThreadRequest | undefined {
+ 		if (this.#unthreaded || this.#chain.disabled || !isThreadable(params)) {
+ 			this.#planned = undefined;
++			this.#decision = {
++				kind: "none",
++				reason: this.#unthreaded ? "unthreaded" : this.#chain.disabled ? "disabled" : "unthreadable",
++			};
+ 			return undefined;
+ 		}
+ 		const planned = this.#planned;
+@@ -237,6 +277,12 @@ export class AnthropicThreadTurn {
+ 			Bun.deepEquals(anchor.fingerprint, fingerprint) &&
+ 			extendsConversation(digests, anchor.digests)
+ 		) {
++			this.#decision = {
++				kind: "continue",
++				messages: digests.length,
++				appended: digests.length - anchor.digests.length,
++				anchorAgeMs: now - anchor.storedAt,
++			};
+ 			this.#claimed = anchor;
+ 			if (this.#chain.anchor === anchor) this.#chain.anchor = undefined;
+ 			const body: MessageCreateParamsStreaming = {
+@@ -263,11 +309,51 @@ export class AnthropicThreadTurn {
+ 					? bridgeBreakpoints(params, previous.digests.length)
+ 					: params.messages;
+ 			request = { kind: "create", body: { ...params, messages, thread: { type: "create" } } };
++			this.#decision = this.#createDecision(anchor, fingerprint, digests, now);
+ 		}
+ 		this.#planned = { params, betaHeader, fingerprint, digests, request };
+ 		return request;
+ 	}
+ 
++	/**
++	 * The latest {@link plan}'s decision, once: `undefined` when it planned as the
++	 * last reported one did, so a retry rung that resends the same request, or
++	 * the same lack of thread, logs nothing new.
++	 */
++	takeDecision(): AnthropicThreadDecision | undefined {
++		const decision = this.#decision;
++		if (!decision) return undefined;
++		const shape = JSON.stringify(decision);
++		if (shape === this.#reported) return undefined;
++		this.#reported = shape;
++		return decision;
++	}
++
++	#createDecision(
++		anchor: AnthropicThreadAnchor | undefined,
++		fingerprint: ThreadFingerprint,
++		digests: readonly string[],
++		now: number,
++	): AnthropicThreadDecision {
++		const messages = digests.length;
++		if (this.#forceCreate) return { kind: "create", reason: "replay", messages };
++		if (!anchor) return { kind: "create", reason: "no-anchor", messages };
++		const anchorAgeMs = now - anchor.storedAt;
++		if (anchorAgeMs >= THREAD_REUSE_WINDOW_MS) return { kind: "create", reason: "expired", messages, anchorAgeMs };
++		if (!Bun.deepEquals(anchor.fingerprint, fingerprint)) {
++			const fields = (Object.keys(fingerprint) as Array<keyof ThreadFingerprint>).filter(
++				field => !Bun.deepEquals(anchor.fingerprint[field], fingerprint[field]),
++			);
++			return { kind: "create", reason: "fields-changed", messages, anchorAgeMs, fields };
++		}
++		const held = anchor.digests.length;
++		let divergedAt = 0;
++		while (divergedAt < held && divergedAt < messages && digests[divergedAt] === anchor.digests[divergedAt]) {
++			divergedAt++;
++		}
++		return { kind: "create", reason: "diverged", messages, anchorAgeMs, held, divergedAt };
++	}
++
+ 	/**
+ 	 * Handle a pre-stream failure of the planned request. Returns how to resend
+ 	 * it when the server refused it for a thread reason; `undefined` leaves the
+diff --git a/packages/ai/src/providers/anthropic.ts b/packages/ai/src/providers/anthropic.ts
+index f4b1dbf6..d1cf0a3c 100644
+--- a/packages/ai/src/providers/anthropic.ts
++++ b/packages/ai/src/providers/anthropic.ts
+@@ -1284,15 +1284,27 @@ function reportedDropKey(params: MessageCreateParamsStreaming, path: string | un
+ 	return `path:${path}`;
+ }
+ 
+-/** Warn once (count and first path) for thinking blocks the API dropped after a prefix change; paths at debug. */
+-export function logDroppedThinking(provider: string, model: string, paths: Array<string | undefined>): void {
++/**
++ * Warn once for the signed thinking blocks the API dropped from one request
++ * after the conversation prefix changed: the count and first path at warn,
++ * every path at debug. One prefix change can drop hundreds of blocks in a
++ * single request, which would otherwise flood the log one line per block.
++ */
++export function logDroppedThinking(
++	provider: string,
++	model: string,
++	paths: Array<string | undefined>,
++	sessionId?: string,
++): void {
+ 	if (paths.length === 0) return;
++	const session = sessionId === undefined ? {} : { sessionId };
+ 	logger.warn(`${provider}: dropped thinking block after conversation prefix changed`, {
+ 		model,
+ 		count: paths.length,
+ 		path: paths[0],
++		...session,
+ 	});
+-	if (paths.length > 1) logger.debug(`${provider}: dropped thinking block paths`, { model, paths });
++	if (paths.length > 1) logger.debug(`${provider}: dropped thinking block paths`, { model, paths, ...session });
+ }
+ 
+ /** Record server-reported input rewrites; `drop_block` re-drops the same blocks each request, so only new ones warn. */
+@@ -1302,6 +1314,7 @@ function applyReportedInputTransformations(
+ 	seen: Set<string>,
+ 	params: MessageCreateParamsStreaming,
+ 	state: AnthropicProviderSessionState | undefined,
++	sessionId: string | undefined,
+ 	replace = false,
+ ): void {
+ 	if (value === undefined || value === null) return;
+@@ -1332,11 +1345,12 @@ function applyReportedInputTransformations(
+ 		}
+ 		dropped.push(transformation.path);
+ 	}
+-	logDroppedThinking("anthropic", output.model, dropped);
++	logDroppedThinking("anthropic", output.model, dropped, sessionId);
+ 	if (repeated > 0) {
+ 		logger.debug("anthropic: API re-dropped previously reported thinking blocks", {
+ 			model: output.model,
+ 			count: repeated,
++			...(sessionId === undefined ? {} : { sessionId }),
+ 		});
+ 	}
+ }
+@@ -2030,6 +2044,14 @@ const streamAnthropicOnce = (
+ 				// `params` stays the full body every retry rung and the refusal credit
+ 				// read; only the wire sees the thread shape, with its beta.
+ 				const threadRequest = threadTurn?.plan(params, sentBetaHeader);
++				const threadDecision = threadTurn?.takeDecision();
++				if (threadDecision) {
++					logger.debug("anthropic: message thread", {
++						sessionId: threadSessionId,
++						model: model.id,
++						...threadDecision,
++					});
++				}
+ 				const wireParams = threadRequest?.body ?? params;
+ 				if (threadTurn && rawRequestDump) rawRequestDump.body = wireParams;
+ 				const requestHeaders = threadRequest ? withBeta(messageThreadsBeta) : perRequestHeaders;
+@@ -2180,6 +2202,7 @@ const streamAnthropicOnce = (
+ 								seenInputTransformations,
+ 								params,
+ 								providerSessionState,
++								options?.sessionId,
+ 							);
+ 							if (startMessage?.usage) {
+ 								setAnthropicUsageCounts(output.usage, startMessage.usage);
+@@ -2390,6 +2413,7 @@ const streamAnthropicOnce = (
+ 								seenInputTransformations,
+ 								params,
+ 								providerSessionState,
++								options?.sessionId,
+ 								true,
+ 							);
+ 							const rawStopReason = delta?.stop_reason;
+@@ -2762,6 +2786,25 @@ const streamAnthropicOnce = (
+ 					!retained.some(block => block.type === "fallback");
+ 				const messageId = output.responseId;
+ 				const message = continuable && messageId ? replayResponse?.(withRetained(retained)) : undefined;
++				if (!messageId || !message) {
++					// The next request of this session will create a new thread and
++					// upload the whole conversation; say why this turn ended its thread.
++					logger.debug("anthropic: message thread not stored", {
++						sessionId: threadSessionId,
++						model: model.id,
++						reason: !messageId
++							? "no-response-id"
++							: output.stopReason !== "stop" && output.stopReason !== "toolUse"
++								? `stop-${output.stopReason}`
++								: output.stopDetails?.type === "pause_turn"
++									? "pause-turn"
++									: output.model !== sourceModel.id
++										? "other-model"
++										: retained.some(block => block.type === "fallback")
++											? "fallback"
++											: "no-replay",
++					});
++				}
+ 				threadTurn.settle(messageId && message ? { messageId, message } : undefined);
+ 			}
+ 			output.duration = performance.now() - startTime;
+diff --git a/packages/ai/test/anthropic-message-thread-decisions.test.ts b/packages/ai/test/anthropic-message-thread-decisions.test.ts
+new file mode 100644
+index 00000000..fd4afaf9
+--- /dev/null
++++ b/packages/ai/test/anthropic-message-thread-decisions.test.ts
+@@ -0,0 +1,105 @@
++/**
++ * Why a message-thread turn continues or starts over. A create uploads the
++ * whole conversation and cannot read the cache its thread's continues wrote,
++ * so the provider logs each turn's decision with its reason: the evidence that
++ * ties a cache-write spike on a long conversation to its cause.
++ */
++import { describe, expect, it } from "bun:test";
++import {
++	type AnthropicThreadChains,
++	AnthropicThreadTurn,
++	anthropicThreadChain,
++} from "@oh-my-pi/pi-ai/providers/anthropic-threads";
++import type { MessageCreateParamsStreaming, MessageParam } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
++
++const T0 = 1_800_000_000_000;
++
++function body(messages: MessageParam[], system = "Be brief."): MessageCreateParamsStreaming {
++	return { model: "claude-sonnet-4-6", max_tokens: 1024, stream: true, system, messages };
++}
++
++const user = (text: string): MessageParam => ({ role: "user", content: text });
++const reply = (text: string): MessageParam => ({ role: "assistant", content: [{ type: "text", text }] });
++
++/** Plan one turn of the session at `now`, report its decision, and store `stored` as its response. */
++function turn(chains: AnthropicThreadChains, params: MessageCreateParamsStreaming, now: number, stored?: MessageParam) {
++	const threadTurn = new AnthropicThreadTurn(anthropicThreadChain(chains, "session"), { resendSystemAndTools: false });
++	threadTurn.plan(params, "", now);
++	const decision = threadTurn.takeDecision();
++	threadTurn.settle(stored && { messageId: `msg_${now}`, message: stored }, now);
++	return decision;
++}
++
++/** A session whose first turn stored `reply("b")` at T0. */
++function opened(): AnthropicThreadChains {
++	const chains: AnthropicThreadChains = new Map();
++	turn(chains, body([user("a")]), T0, reply("b"));
++	return chains;
++}
++
++describe("anthropic message thread decisions", () => {
++	it("reports a create with nothing to continue, then a continue with what it appends", () => {
++		const chains: AnthropicThreadChains = new Map();
++		expect(turn(chains, body([user("a")]), T0, reply("b"))).toEqual({
++			kind: "create",
++			reason: "no-anchor",
++			messages: 1,
++		});
++		expect(turn(chains, body([user("a"), reply("b"), user("c")]), T0 + 1_000)).toEqual({
++			kind: "continue",
++			messages: 3,
++			appended: 1,
++			anchorAgeMs: 1_000,
++		});
++	});
++
++	it("reports a turn that was not stored as leaving its successor nothing to continue", () => {
++		const chains: AnthropicThreadChains = new Map();
++		turn(chains, body([user("a")]), T0);
++		expect(turn(chains, body([user("a"), reply("b"), user("c")]), T0 + 1_000)).toMatchObject({
++			kind: "create",
++			reason: "no-anchor",
++		});
++	});
++
++	it("names why a turn starts over: expired, changed fields, or diverged history", () => {
++		expect(turn(opened(), body([user("a"), reply("b"), user("c")]), T0 + 300_000)).toEqual({
++			kind: "create",
++			reason: "expired",
++			messages: 3,
++			anchorAgeMs: 300_000,
++		});
++		expect(turn(opened(), body([user("a"), reply("b"), user("c")], "Be thorough."), T0 + 1_000)).toEqual({
++			kind: "create",
++			reason: "fields-changed",
++			messages: 3,
++			anchorAgeMs: 1_000,
++			fields: ["system"],
++		});
++		expect(turn(opened(), body([user("a"), reply("edited"), user("c")]), T0 + 1_000)).toEqual({
++			kind: "create",
++			reason: "diverged",
++			messages: 3,
++			anchorAgeMs: 1_000,
++			held: 2,
++			divergedAt: 1,
++		});
++	});
++
++	it("reports a body a thread cannot hold, and each decision only once across retry rungs", () => {
++		const chains: AnthropicThreadChains = new Map();
++		const threadTurn = new AnthropicThreadTurn(anthropicThreadChain(chains, "session"), {
++			resendSystemAndTools: false,
++		});
++		const params = body([user("a")]);
++		threadTurn.plan(params, "", T0);
++		expect(threadTurn.takeDecision()).toMatchObject({ kind: "create" });
++		// A transient retry resends the same request: nothing new to report.
++		threadTurn.plan(params, "", T0);
++		expect(threadTurn.takeDecision()).toBeUndefined();
++
++		const compacting: MessageCreateParamsStreaming = { ...body([user("a")]), compaction: { type: "summarize" } };
++		threadTurn.plan(compacting, "", T0);
++		expect(threadTurn.takeDecision()).toEqual({ kind: "none", reason: "unthreadable" });
++	});
++});
+diff --git a/packages/ai/test/auth-gateway-request-log.test.ts b/packages/ai/test/auth-gateway-request-log.test.ts
+new file mode 100644
+index 00000000..52298457
+--- /dev/null
++++ b/packages/ai/test/auth-gateway-request-log.test.ts
+@@ -0,0 +1,208 @@
++/**
++ * `GET /v1/usage/requests`: one record per finished chat request, with the
++ * conversation it belongs to, read by cursor.
++ */
++import { afterEach, beforeEach, describe, expect, it } from "bun:test";
++import * as fs from "node:fs/promises";
++import * as os from "node:os";
++import * as path from "node:path";
++import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
++import {
++	AuthGatewayRequestLog,
++	type AuthGatewayRequestLogPage,
++	type AuthGatewayRouter,
++	createAuthGatewayRouter,
++	parseRequestLogQuery,
++	resolveClientThread,
++} from "@oh-my-pi/pi-ai/auth-gateway";
++import type { AuthGatewayClientScope } from "@oh-my-pi/pi-ai/auth-gateway";
++import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
++import { createMockModel, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
++
++const AMP_THREAD = "T-01a22ffc-571c-7628-8229-fd8109e1a25f";
++
++/** A finished request's fields that the log does not compute itself. */
++function entry(requestId: string) {
++	return {
++		requestId,
++		startedAt: 1,
++		finishedAt: 2,
++		format: "anthropic-messages",
++		stream: true,
++		client: { installId: "key:amp", app: "amp" },
++		requestedModel: "claude-test",
++		provider: "anthropic",
++		model: "claude-test",
++		stopReason: "stop" as const,
++		usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4 },
++		costUsd: 0.5,
++		session: { id: "s", found: "new" as const, appended: 0 },
++	};
++}
++
++describe("auth-gateway request log", () => {
++	it("reads after a cursor, oldest first, a page at a time", () => {
++		const log = new AuthGatewayRequestLog(10);
++		expect(log.read()).toMatchObject({ oldestSeq: 0, latestSeq: 0, requests: [] });
++		for (const id of ["a", "b", "c"]) log.record(entry(id));
++
++		const page = log.read(0, 2);
++		expect(page.requests.map(r => [r.seq, r.requestId])).toEqual([
++			[1, "a"],
++			[2, "b"],
++		]);
++		expect(page).toMatchObject({ bootId: log.bootId, oldestSeq: 1, latestSeq: 3 });
++		expect(log.read(2).requests.map(r => r.requestId)).toEqual(["c"]);
++		expect(log.read(3).requests).toEqual([]);
++		// A cursor from before a restart reads nothing; bootId tells the reader why.
++		expect(log.read(99).requests).toEqual([]);
++	});
++
++	it("drops the oldest records past its capacity, and says so by oldestSeq", () => {
++		const log = new AuthGatewayRequestLog(3);
++		for (const id of ["a", "b", "c", "d", "e"]) log.record(entry(id));
++		const page = log.read(1);
++		expect(page.oldestSeq).toBe(3);
++		expect(page.latestSeq).toBe(5);
++		expect(page.requests.map(r => r.requestId)).toEqual(["c", "d", "e"]);
++	});
++
++	it("parses and bounds the query", () => {
++		const parse = (query: string) => parseRequestLogQuery(new URLSearchParams(query));
++		expect(parse("")).toEqual({ after: 0, limit: 1_000 });
++		expect(parse("after=7&limit=20")).toEqual({ after: 7, limit: 20 });
++		expect(parse("limit=999999")).toEqual({ after: 0, limit: 5_000 });
++		expect(parse("after=-1")).toHaveProperty("error");
++		expect(parse("after=1.5")).toHaveProperty("error");
++		expect(parse("limit=0")).toHaveProperty("error");
++	});
++});
++
++describe("auth-gateway client thread", () => {
++	it("takes Amp's thread id, then Claude Code's session id", () => {
++		expect(resolveClientThread(new Headers({ "x-amp-thread-id": AMP_THREAD }))).toEqual({
++			source: "amp",
++			id: AMP_THREAD,
++		});
++		expect(resolveClientThread(new Headers({ "x-claude-code-session-id": " abc " }))).toEqual({
++			source: "claude-code",
++			id: "abc",
++		});
++		expect(resolveClientThread(new Headers())).toBeUndefined();
++	});
++
++	it("ignores an id that is not short visible ASCII", () => {
++		expect(resolveClientThread(new Headers({ "x-amp-thread-id": "a b" }))).toBeUndefined();
++		expect(resolveClientThread(new Headers({ "x-amp-thread-id": "x".repeat(129) }))).toBeUndefined();
++	});
++});
++
++describe("auth-gateway /v1/usage/requests", () => {
++	let dir: string;
++	let storage: AuthStorage;
++	let mock: MockModel;
++	let router: AuthGatewayRouter;
++
++	beforeEach(async () => {
++		registerMockApi();
++		dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-request-log-"));
++		storage = await AuthStorage.create(path.join(dir, "auth.db"));
++		storage.keys.setRuntime("openrouter", "test-key");
++		mock = createMockModel({ provider: "openrouter", id: "mock/request-log" });
++		router = createAuthGatewayRouter({ storage, resolveModel: () => mock.model });
++	});
++
++	afterEach(async () => {
++		router.close();
++		storage.close();
++		await fs.rm(dir, { recursive: true, force: true });
++		clearCustomApis();
++	});
++
++	function chat(messages: string[], headers: Record<string, string> = {}, stream = false): Request {
++		return new Request("http://gateway/v1/chat/completions", {
++			method: "POST",
++			headers: { "content-type": "application/json", ...headers },
++			body: JSON.stringify({
++				model: "mock/request-log",
++				stream,
++				messages: messages.map((content, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content })),
++			}),
++		});
++	}
++
++	async function requests(query = "", client?: AuthGatewayClientScope): Promise<Response> {
++		return router.route(new Request(`http://gateway/v1/usage/requests${query}`), "test", client);
++	}
++
++	it("records each chat request with its usage, session and thread", async () => {
++		const usage = { input: 100, output: 20, cacheRead: 50, cacheWrite: 30, cost: { total: 0.25 } };
++		mock.push({ content: ["one"], usage });
++		mock.push({ content: ["two"], usage });
++		const amp = { "x-amp-thread-id": AMP_THREAD, "x-omp-install-id": "key:amp", "x-omp-app": "amp" };
++
++		const first = await router.route(chat(["hi"], amp), "test");
++		expect(first.status).toBe(200);
++		// The next turn extends the first one's history, streamed this time.
++		const second = await router.route(chat(["hi", "one", "more"], amp, true), "test");
++		expect(second.status).toBe(200);
++		await second.text();
++		// The streamed record lands when its result settles.
++		await Bun.sleep(0);
++
++		const response = await requests();
++		expect(response.status).toBe(200);
++		const page = (await response.json()) as AuthGatewayRequestLogPage;
++		expect(page.latestSeq).toBe(2);
++		expect(page.requests[0]).toMatchObject({
++			seq: 1,
++			requestId: first.headers.get("x-request-id"),
++			format: "openai-chat",
++			stream: false,
++			client: { installId: "key:amp", app: "amp" },
++			requestedModel: "mock/request-log",
++			provider: "openrouter",
++			model: "mock/request-log",
++			stopReason: "stop",
++			usage: { input: 100, output: 20, cacheRead: 50, cacheWrite: 30 },
++			costUsd: 0.25,
++			session: { found: "new", appended: 0 },
++			thread: { source: "amp", id: AMP_THREAD },
++		});
++		expect(page.requests[1]).toMatchObject({
++			seq: 2,
++			stream: true,
++			session: { found: "history", appended: 2 },
++			thread: { source: "amp", id: AMP_THREAD },
++		});
++		const [a, b] = page.requests;
++		expect(a.finishedAt).toBeGreaterThanOrEqual(a.startedAt);
++		expect(b.startedAt).toBeGreaterThanOrEqual(a.startedAt);
++		const after = (await (await requests("?after=1")).json()) as AuthGatewayRequestLogPage;
++		expect(after.requests.map(r => r.seq)).toEqual([2]);
++	});
++
++	it("records a request that failed upstream, without usage", async () => {
++		mock.push({ stopReason: "error", errorMessage: "upstream down" });
++		const response = await router.route(chat(["hi"]), "test");
++		expect(response.status).toBeGreaterThanOrEqual(400);
++		const page = (await (await requests()).json()) as AuthGatewayRequestLogPage;
++		expect(page.requests).toHaveLength(1);
++		expect(page.requests[0]).toMatchObject({ stopReason: "error", costUsd: 0 });
++		expect(page.requests[0].thread).toBeUndefined();
++	});
++
++	it("does not record a request refused before it reached a provider", async () => {
++		const response = await router.route(
++			new Request("http://gateway/v1/chat/completions", { method: "POST", body: "{not json" }),
++			"test",
++		);
++		expect(response.status).toBe(400);
++		expect(((await (await requests()).json()) as AuthGatewayRequestLogPage).requests).toEqual([]);
++	});
++
++	it("refuses a malformed cursor and a scoped client", async () => {
++		expect((await requests("?after=x")).status).toBe(400);
++		expect((await requests("", {} as AuthGatewayClientScope)).status).toBe(403);
++	});
++});
+diff --git a/packages/ai/test/auth-gateway-session-state-found.test.ts b/packages/ai/test/auth-gateway-session-state-found.test.ts
+new file mode 100644
+index 00000000..947757c9
+--- /dev/null
++++ b/packages/ai/test/auth-gateway-session-state-found.test.ts
+@@ -0,0 +1,52 @@
++/**
++ * How a request found its retained session state, which the gateway logs on
++ * every request: a request that finds none starts its message thread over and
++ * uploads its whole conversation, so this is what explains such an upload.
++ */
++import { describe, expect, it } from "bun:test";
++import { AuthGatewaySessionStateStore } from "@oh-my-pi/pi-ai/auth-gateway";
++import type { AuthGatewaySessionStateRequest } from "@oh-my-pi/pi-ai/auth-gateway";
++import type { Message } from "@oh-my-pi/pi-ai/types";
++import { buildModel } from "@oh-my-pi/pi-catalog/build";
++
++const MODEL = buildModel({
++	id: "claude-sonnet-4-6",
++	name: "Claude Sonnet 4.6",
++	api: "anthropic-messages",
++	provider: "anthropic",
++	baseUrl: "https://api.anthropic.com",
++	reasoning: false,
++	input: ["text"],
++	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++	contextWindow: 200_000,
++	maxTokens: 8_192,
++});
++
++function request(texts: string[], clientKey?: string): AuthGatewaySessionStateRequest {
++	const messages: Message[] = texts.map((content, index) => ({ role: "user", content, timestamp: index }));
++	return { clientKey, model: MODEL, context: { messages }, account: "credential:1" };
++}
++
++/** Acquire and release at once, returning how the request found its state. */
++function place(store: AuthGatewaySessionStateStore, req: AuthGatewaySessionStateRequest) {
++	const lease = store.acquire(req);
++	lease.release();
++	return { found: lease.found, appended: lease.appended };
++}
++
++describe("auth-gateway session state lookup", () => {
++	it("finds a keyless conversation by the history it extends, and says how far it moved on", () => {
++		const store = new AuthGatewaySessionStateStore();
++		expect(place(store, request(["a"]))).toEqual({ found: "new", appended: 0 });
++		expect(place(store, request(["a", "b", "c"]))).toEqual({ found: "history", appended: 2 });
++		// A branch that shares the opening finds nothing: the conversation it shares
++		// it with has moved on to a longer history.
++		expect(place(store, request(["a", "x"]))).toEqual({ found: "new", appended: 0 });
++	});
++
++	it("finds a conversation by the client's key", () => {
++		const store = new AuthGatewaySessionStateStore();
++		expect(place(store, request(["a"], "thread-1"))).toEqual({ found: "new", appended: 0 });
++		expect(place(store, request(["a", "b"], "thread-1"))).toEqual({ found: "client-key", appended: 0 });
++	});
++});
