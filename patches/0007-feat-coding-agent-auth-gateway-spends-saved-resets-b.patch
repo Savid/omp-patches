@@ -18,15 +18,18 @@ spending a reset to lift a block stays with the session whose request hit
 it. Only `yes` spends: with nothing set to `yes` no timer starts. Each
 spend takes the same cross-process fence as `omp usage reset`, rechecks a
 Codex balance under it, is attempted once per credit, and a failure that
-may pass is deferred for 30 minutes.
+may pass is deferred for 30 minutes. Every attempt is logged as a
+`reset spend` record with trigger `sweep`, as a session's and
+`omp usage reset`'s are, naming the account by credential id, never its
+email: `/debug` report bundles copy the log.
 
 Upstream-Status: Pending
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../coding-agent/src/cli/auth-gateway-cli.ts  |   9 +
- .../coding-agent/src/session/reset-salvage.ts | 222 ++++++++++++++++++
- .../coding-agent/test/reset-salvage.test.ts   | 151 ++++++++++++
- 3 files changed, 382 insertions(+)
+ .../coding-agent/src/session/reset-salvage.ts | 235 ++++++++++++++++++
+ .../coding-agent/test/reset-salvage.test.ts   | 171 +++++++++++++
+ 3 files changed, 415 insertions(+)
  create mode 100644 packages/coding-agent/src/session/reset-salvage.ts
  create mode 100644 packages/coding-agent/test/reset-salvage.test.ts
 
@@ -66,10 +69,10 @@ index 6af188cd..fcfc749c 100644
  			await handle.close();
 diff --git a/packages/coding-agent/src/session/reset-salvage.ts b/packages/coding-agent/src/session/reset-salvage.ts
 new file mode 100644
-index 00000000..b8a45c36
+index 00000000..d8ac56e1
 --- /dev/null
 +++ b/packages/coding-agent/src/session/reset-salvage.ts
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,235 @@
 +/**
 + * Saved-reset salvage for a long-lived broker client such as
 + * `omp auth-gateway serve`, which has no session to run it.
@@ -101,7 +104,7 @@ index 00000000..b8a45c36
 +	resetPlanSettings,
 +	resetWindowMode,
 +} from "./codex-auto-reset";
-+import { checkCodexBalance, resetLockPath, withResetFence } from "./reset-fence";
++import { checkCodexBalance, logResetSpend, resetLockPath, withResetFence } from "./reset-fence";
 +import { cfgClaudeResets, cfgCodexResets, resetWindowModes } from "./settings";
 +
 +type SalvageProvider = "openai-codex" | "anthropic";
@@ -182,7 +185,16 @@ index 00000000..b8a45c36
 +			coordinator.lastAttemptAtByAccount.set(action.accountKey, Date.now());
 +			const redeem = () =>
 +				storage.resets.redeem({ target: action.target, baseUrlResolver, signal: AbortSignal.timeout(15_000) });
++			// Logged like a session's spends: by credential id, never the account's email.
++			const attempt = {
++				trigger: "sweep" as const,
++				target: action.target,
++				reason: action.reason,
++				window: action.window,
++			};
++			const credentialId = action.target.credentialId;
 +			let outcome: ResetCreditRedeemOutcome | undefined;
++			let fencedBy: string | undefined;
 +			try {
 +				const lockKey = resetAccountLockKey(action.target);
 +				outcome = !lockKey
@@ -190,7 +202,10 @@ index 00000000..b8a45c36
 +					: await withResetFence<ResetCreditRedeemOutcome | undefined>(
 +							resetLockPath(lockKey, coordinator.resetLockPath),
 +							// Another process spent for this account moments ago.
-+							async () => undefined,
++							async marker => {
++								fencedBy = marker.state;
++								return undefined;
++							},
 +							async markedRedeem => {
 +								// Claude's redeem rechecks its exact offer; Codex's balance is rechecked here.
 +								if (provider === "openai-codex") {
@@ -208,14 +223,15 @@ index 00000000..b8a45c36
 +			} catch (error) {
 +				coordinator.attemptedKeys.delete(action.attemptKey);
 +				coordinator.deferredUntilByKey.set(action.attemptKey, Date.now() + REDEEM_RETRY_DEFER_MS);
-+				logger.warn("reset-salvage: redeem threw, deferred", {
-+					provider,
-+					account: action.label,
-+					error: String(error),
-+				});
++				logger.warn("reset-salvage: redeem threw, deferred", { provider, credentialId, error: String(error) });
++				logResetSpend({ ...attempt, code: "error", error: String(error) });
 +				continue;
 +			}
-+			if (!outcome) continue;
++			if (!outcome) {
++				logResetSpend({ ...attempt, code: fencedBy !== undefined ? "fenced" : "balance_spent", marker: fencedBy });
++				continue;
++			}
++			logResetSpend({ ...attempt, code: outcome.code, creditId: outcome.creditId, cleared: outcome.cleared });
 +			if (!isTerminalRedeemOutcome(outcome.code)) {
 +				coordinator.attemptedKeys.delete(action.attemptKey);
 +				coordinator.deferredUntilByKey.set(action.attemptKey, Date.now() + REDEEM_RETRY_DEFER_MS);
@@ -224,13 +240,13 @@ index 00000000..b8a45c36
 +				spent.push(action.target.credentialId);
 +				logger.info("reset-salvage: spent a saved reset before it expired", {
 +					provider,
-+					account: action.label,
++					credentialId,
 +					expiresInMs: action.expiresInMs,
 +					window: action.salvageWindow,
 +					usedFraction: action.salvageUsedFraction,
 +				});
 +			} else {
-+				logger.warn("reset-salvage: reset not spent", { provider, account: action.label, code: outcome.code });
++				logger.warn("reset-salvage: reset not spent", { provider, credentialId, code: outcome.code });
 +			}
 +		}
 +		return spent;
@@ -294,11 +310,11 @@ index 00000000..b8a45c36
 +}
 diff --git a/packages/coding-agent/test/reset-salvage.test.ts b/packages/coding-agent/test/reset-salvage.test.ts
 new file mode 100644
-index 00000000..f827d18a
+index 00000000..a6816995
 --- /dev/null
 +++ b/packages/coding-agent/test/reset-salvage.test.ts
-@@ -0,0 +1,151 @@
-+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+@@ -0,0 +1,171 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 +import type {
 +	AuthStorage,
 +	ResetCreditAccountStatus,
@@ -316,7 +332,7 @@ index 00000000..f827d18a
 +	resetSalvageProviders,
 +	startResetSalvage,
 +} from "@oh-my-pi/pi-coding-agent/session/reset-salvage";
-+import { TempDir } from "@oh-my-pi/pi-utils";
++import { logger, TempDir } from "@oh-my-pi/pi-utils";
 +
 +const HOUR = 3_600_000;
 +const DAY = 24 * HOUR;
@@ -402,6 +418,7 @@ index 00000000..f827d18a
 +	});
 +
 +	afterEach(() => {
++		vi.restoreAllMocks();
 +		tempDir.removeSync();
 +	});
 +
@@ -447,5 +464,24 @@ index 00000000..f827d18a
 +		expect(await salvage.sweep()).toEqual([]);
 +		expect(fake.redeemed).toHaveLength(1);
 +		expect(coordinator.deferredUntilByKey.size).toBe(1);
++	});
++
++	it("logs each attempt as a sweep by credential id, a fenced one included, never the email", async () => {
++		const info = vi.spyOn(logger, "info");
++		const warn = vi.spyOn(logger, "warn");
++		const fake = fakeStorage(codexReport(0.6), creditStatus(2 * HOUR));
++		await createResetSalvage({ storage: fake.storage, settings: consenting(), coordinator }).sweep();
++		// Another process on the same database, moments later: fenced, nothing sent.
++		const other = createCodexAutoRedeemCoordinator();
++		other.resetLockPath = coordinator.resetLockPath;
++		await createResetSalvage({ storage: fake.storage, settings: consenting(), coordinator: other }).sweep();
++
++		expect(fake.redeemed).toHaveLength(1);
++		const spends = info.mock.calls.filter(([message]) => message === "reset spend").map(([, fields]) => fields);
++		expect(spends).toEqual([
++			expect.objectContaining({ trigger: "sweep", credentialId: CREDENTIAL_ID, code: "reset" }),
++			expect.objectContaining({ trigger: "sweep", credentialId: CREDENTIAL_ID, code: "fenced", marker: "reset" }),
++		]);
++		expect(JSON.stringify([...info.mock.calls, ...warn.mock.calls])).not.toContain(EMAIL);
 +	});
 +});
