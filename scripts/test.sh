@@ -22,6 +22,8 @@ suites=(
 
 cd "$dir"
 bun install --frozen-lockfile >/dev/null
+# Typed prompt declarations the type checks read; generated, not committed.
+bun run gen:prompts >/dev/null
 
 # The native addon from the release, so nothing is compiled.
 case "$(uname -m)" in

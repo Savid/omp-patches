@@ -42,10 +42,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 packages/ai/src/providers/openai-codex/replayed-reasoning.ts
 
 diff --git a/packages/ai/src/provider-session-state.ts b/packages/ai/src/provider-session-state.ts
-index 99325411..96a0b446 100644
+index 50db8a61..f935e048 100644
 --- a/packages/ai/src/provider-session-state.ts
 +++ b/packages/ai/src/provider-session-state.ts
-@@ -32,6 +32,8 @@
+@@ -34,6 +34,8 @@
   *   bearer (`getCodexWebSocketSessionKey`), so a switch naturally lands on a
   *   fresh transport session while the old one stays reachable for teardown.
   *   Resetting from the outside would close a socket a retry may still be on.
@@ -55,10 +55,10 @@ index 99325411..96a0b446 100644
   *   server-side workflow plus socket, and the switch happens *inside* the
   *   request that may still be resuming it. Tearing it down here would abort the
 diff --git a/packages/ai/src/providers/openai-codex-responses.ts b/packages/ai/src/providers/openai-codex-responses.ts
-index 4dbd6af4..965fff7d 100644
+index 1d3c214f..056a3c4b 100644
 --- a/packages/ai/src/providers/openai-codex-responses.ts
 +++ b/packages/ai/src/providers/openai-codex-responses.ts
-@@ -99,6 +99,11 @@ import {
+@@ -105,6 +105,11 @@ import {
  	planSteeredRequest,
  	toSteerInputItems,
  } from "./openai-codex/live-steering";
@@ -70,7 +70,7 @@ index 4dbd6af4..965fff7d 100644
  import { CodexApiError } from "./openai-codex/response-handler";
  import { getCodexAttestationHeader } from "./openai-codex-attestation";
  import { applyFinalizeResult, stampStreamTiming } from "./assistant-stream";
-@@ -144,6 +149,7 @@ import {
+@@ -153,6 +158,7 @@ import {
  	convertResponsesAssistantMessage,
  	convertResponsesInputContent,
  	createSequentialCutoffSummaryState,
@@ -78,7 +78,7 @@ index 4dbd6af4..965fff7d 100644
  	encodeResponsesToolCallId,
  	encodeTextSignatureV1,
  	escapeReplayedControlTokens,
-@@ -459,6 +465,8 @@ export interface CodexProviderSessionState extends ProviderSessionState {
+@@ -482,6 +488,8 @@ export interface CodexProviderSessionState extends ProviderSessionState {
  	metadataSessions: Map<string, CodexMetadataSessionState>;
  	/** `configuration_update` effort baselines, keyed by model + session. */
  	effortControls: Map<string, OpenAIEffortControlState<ReasoningConfig["effort"]>>;
@@ -87,7 +87,7 @@ index 4dbd6af4..965fff7d 100644
  }
  
  /** Request classification encoded in Codex turn metadata. */
-@@ -1297,6 +1305,7 @@ function createCodexRequestContext(
+@@ -1320,6 +1328,7 @@ function createCodexRequestContext(
  	};
  
  	const providerSessionState = getCodexProviderSessionState(options?.providerSessionState);
@@ -95,7 +95,7 @@ index 4dbd6af4..965fff7d 100644
  	const isolatedTransportState =
  		contextOptions.isolateCompactionTransport && options?.codexCompaction
  			? createCodexProviderSessionState()
-@@ -1541,11 +1550,25 @@ async function openInitialCodexEventStream(
+@@ -1573,11 +1582,25 @@ async function openInitialCodexEventStream(
  	} else if (websocketState) {
  		releaseIdleCodexWebSocket(websocketState);
  	}
@@ -126,7 +126,7 @@ index 4dbd6af4..965fff7d 100644
  	}
  }
  
-@@ -2687,6 +2710,9 @@ class CodexStreamProcessor {
+@@ -2774,6 +2797,9 @@ class CodexStreamProcessor {
  		if (await this.#tryDropRejectedAccessPrograms(error)) {
  			return true;
  		}
@@ -136,7 +136,7 @@ index 4dbd6af4..965fff7d 100644
  		if (await this.#tryRecoverWhitespaceToolCallLoop(error)) {
  			return true;
  		}
-@@ -2865,6 +2891,33 @@ class CodexStreamProcessor {
+@@ -2952,6 +2978,33 @@ class CodexStreamProcessor {
  		) {
  			return false;
  		}
@@ -170,7 +170,7 @@ index 4dbd6af4..965fff7d 100644
  		this.#closeOpenBlocksForReplay();
  		const websocketState = this.requestContext.websocketState;
  		if (websocketState) resetCodexWebSocketAppendState(websocketState);
-@@ -2877,7 +2930,6 @@ class CodexStreamProcessor {
+@@ -2964,7 +3017,6 @@ class CodexStreamProcessor {
  		} else {
  			await this.#reopenSseStream(websocketState);
  		}
@@ -178,9 +178,9 @@ index 4dbd6af4..965fff7d 100644
  	}
  
  	/**
-@@ -4478,7 +4530,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
- 		msgIndex += 1;
+@@ -4622,7 +4674,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
  	}
+ 	flushPendingToolResultMedia();
  
 -	return messages;
 +	return dropUnfollowedResponsesReasoning(messages);
@@ -188,7 +188,7 @@ index 4dbd6af4..965fff7d 100644
  
  function normalizeInputMessageContent(
 diff --git a/packages/ai/src/providers/openai-codex-state.ts b/packages/ai/src/providers/openai-codex-state.ts
-index 5086c329..ce9f9b9f 100644
+index 2be30117..128bca58 100644
 --- a/packages/ai/src/providers/openai-codex-state.ts
 +++ b/packages/ai/src/providers/openai-codex-state.ts
 @@ -45,6 +45,7 @@ export function createCodexProviderSessionState(): CodexProviderSessionState {
@@ -298,10 +298,10 @@ index 00000000..036b0b22
 +	return REJECTION_PATTERN.test(error.message);
 +}
 diff --git a/packages/ai/src/providers/openai-responses-server.ts b/packages/ai/src/providers/openai-responses-server.ts
-index 15fc52fb..23f92b2c 100644
+index 47f87446..818d4f48 100644
 --- a/packages/ai/src/providers/openai-responses-server.ts
 +++ b/packages/ai/src/providers/openai-responses-server.ts
-@@ -429,23 +429,9 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
+@@ -424,23 +424,9 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
  							id: msg.id,
  							phase: msg.phase,
  						});
@@ -329,10 +329,10 @@ index 15fc52fb..23f92b2c 100644
  					}
  				}
 diff --git a/packages/ai/src/providers/openai-shared.ts b/packages/ai/src/providers/openai-shared.ts
-index 8e090d3a..bbacefdc 100644
+index 695e79d6..f16c9669 100644
 --- a/packages/ai/src/providers/openai-shared.ts
 +++ b/packages/ai/src/providers/openai-shared.ts
-@@ -2745,6 +2745,29 @@ function isResponsesAssistantTurnBoundary(item: ResponseInput[number]): boolean
+@@ -2946,6 +2946,29 @@ function isResponsesAssistantTurnBoundary(item: ResponseInput[number]): boolean
  	return "role" in item && item.role !== "assistant";
  }
  

@@ -25,13 +25,16 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../test/auth-gateway-usage-reporting.test.ts | 196 ++++++++++++++++++
  packages/catalog/src/types.ts                 |  15 ++
  .../src/modes/rpc/wire/content.ts             |   3 +
- .../src/modes/rpc/wire/rpc-wire.generated.ts  |   3 +
- .../src/modes/rpc/wire/rpc-wire.schema.json   |   9 +
- 15 files changed, 413 insertions(+), 15 deletions(-)
+ .../src/modes/rpc/wire/rpc-wire.generated.ts  |   6 +
+ .../src/modes/rpc/wire/rpc-wire.schema.json   |  12 ++
+ sdk/go/omp-rpc/wire.go                        |  37 ++--
+ sdk/python/omp-rpc/src/omp_rpc/_wire.py       |   6 +
+ sdk/rust/omp-rpc/src/wire.rs                  |  21 ++
+ 18 files changed, 469 insertions(+), 29 deletions(-)
  create mode 100644 packages/ai/test/auth-gateway-usage-reporting.test.ts
 
 diff --git a/packages/ai/src/providers/anthropic-messages-server.ts b/packages/ai/src/providers/anthropic-messages-server.ts
-index f81b9fb9..6802c6b8 100644
+index b161f9e7..92785627 100644
 --- a/packages/ai/src/providers/anthropic-messages-server.ts
 +++ b/packages/ai/src/providers/anthropic-messages-server.ts
 @@ -31,6 +31,7 @@ import {
@@ -64,7 +67,7 @@ index f81b9fb9..6802c6b8 100644
  	const prefix = `${provider}/`;
  	return wireModelId.startsWith(prefix) ? wireModelId.slice(prefix.length) : wireModelId;
  }
-@@ -627,11 +631,25 @@ function encodeContentBlocks(message: AssistantMessage): Record<string, unknown>
+@@ -619,11 +623,25 @@ function encodeContentBlocks(message: AssistantMessage): Record<string, unknown>
  }
  
  function encodeUsage(message: AssistantMessage): Record<string, unknown> {
@@ -91,10 +94,10 @@ index f81b9fb9..6802c6b8 100644
  }
  
 diff --git a/packages/ai/src/providers/anthropic.ts b/packages/ai/src/providers/anthropic.ts
-index cc6da2be..7a8b2660 100644
+index a370f2a8..fb5874dc 100644
 --- a/packages/ai/src/providers/anthropic.ts
 +++ b/packages/ai/src/providers/anthropic.ts
-@@ -824,6 +824,8 @@ function setAnthropicUsageCounts(usage: Usage, source: AnthropicWireUsage): void
+@@ -886,6 +886,8 @@ function setAnthropicUsageCounts(usage: Usage, source: AnthropicWireUsage): void
  	usage.output = source.output_tokens || 0;
  	usage.cacheRead = source.cache_read_input_tokens || 0;
  	usage.cacheWrite = source.cache_creation_input_tokens || 0;
@@ -103,7 +106,7 @@ index cc6da2be..7a8b2660 100644
  }
  
  function sumUsageTokens(usage: Usage): void {
-@@ -2439,6 +2441,7 @@ const streamAnthropicOnce = (
+@@ -2616,6 +2618,7 @@ const streamAnthropicOnce = (
  								}
  								if (deltaUsage.cache_creation_input_tokens != null) {
  									output.usage.cacheWrite = deltaUsage.cache_creation_input_tokens;
@@ -112,10 +115,10 @@ index cc6da2be..7a8b2660 100644
  								applyWireUsage(deltaUsage);
  							}
 diff --git a/packages/ai/src/providers/openai-chat-server-schema.ts b/packages/ai/src/providers/openai-chat-server-schema.ts
-index 79bd7100..4bc65ea9 100644
+index 6e7412a9..5278a77f 100644
 --- a/packages/ai/src/providers/openai-chat-server-schema.ts
 +++ b/packages/ai/src/providers/openai-chat-server-schema.ts
-@@ -140,6 +140,9 @@ export const assistantMessageSchema = type({
+@@ -139,6 +139,9 @@ export const assistantMessageSchema = type({
  	// continuations replay the model's actual reasoning instead of a
  	// synthesized placeholder.
  	"reasoning_content?": "string | null",
@@ -357,7 +360,7 @@ index d7683532..14ef094c 100644
  						case "error": {
  							const msg = event.error.errorMessage ?? "stream error";
 diff --git a/packages/ai/src/providers/openai-responses-server.ts b/packages/ai/src/providers/openai-responses-server.ts
-index 4cfc7ab8..3d4f25f4 100644
+index df4b1049..cb1e3b02 100644
 --- a/packages/ai/src/providers/openai-responses-server.ts
 +++ b/packages/ai/src/providers/openai-responses-server.ts
 @@ -51,6 +51,7 @@ import {
@@ -368,7 +371,7 @@ index 4cfc7ab8..3d4f25f4 100644
  	coerceNullMessageContentInPlace,
  	encodeTextSignatureV1,
  	parseAssistantMessagePhase,
-@@ -855,12 +856,32 @@ function buildOutputItems(message: AssistantMessage): OutputItem[] {
+@@ -851,12 +852,32 @@ function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputI
  function buildUsage(message: AssistantMessage): Record<string, unknown> {
  	const u = message.usage;
  	const inputTokens = u.input + u.cacheRead + u.cacheWrite;
@@ -404,10 +407,10 @@ index 4cfc7ab8..3d4f25f4 100644
  }
  
 diff --git a/packages/ai/src/providers/openai-shared.ts b/packages/ai/src/providers/openai-shared.ts
-index 9b76e582..8e090d3a 100644
+index cbff0f69..695e79d6 100644
 --- a/packages/ai/src/providers/openai-shared.ts
 +++ b/packages/ai/src/providers/openai-shared.ts
-@@ -501,7 +501,8 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
+@@ -524,7 +524,8 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
  	// carries the provider spend. Both are real charges, so add them (verified
  	// live 2026-10-02: openrouter/openai/gpt-6.1-sol returned `cost: 0,
  	// is_byok: true, cost_details.upstream_inference_cost: 6.6e-05`).
@@ -417,7 +420,7 @@ index 9b76e582..8e090d3a 100644
  		const details = Reflect.get(rawUsage, "cost_details");
  		const upstreamCost =
  			typeof details === "object" && details !== null ? Reflect.get(details, "upstream_inference_cost") : undefined;
-@@ -509,6 +510,7 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
+@@ -532,6 +533,7 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
  			const creditsCharge =
  				typeof reportedCost === "number" && Number.isFinite(reportedCost) && reportedCost >= 0 ? reportedCost : 0;
  			reportedCost = creditsCharge + upstreamCost;
@@ -425,7 +428,7 @@ index 9b76e582..8e090d3a 100644
  		}
  	}
  	if (typeof reportedCost !== "number" || !Number.isFinite(reportedCost) || reportedCost < 0) return;
-@@ -528,6 +530,16 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
+@@ -551,6 +553,16 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
  		usage.cost.cacheWrite = 0;
  	}
  	usage.cost.total = reportedCost;
@@ -441,8 +444,8 @@ index 9b76e582..8e090d3a 100644
 +	return Number.isFinite(total) && total > 0 ? total : undefined;
  }
  
- export interface OpenAIUsageAccountingInput {
-@@ -547,6 +559,7 @@ export interface OpenAIUsageAccounting {
+ /** Cache-write tokens by TTL bucket, as OpenAI Responses-family usage reports them. */
+@@ -592,6 +604,7 @@ export interface OpenAIUsageAccounting {
  	cacheWrite: number;
  	totalTokens: number;
  	reasoningTokens?: number;
@@ -450,7 +453,7 @@ index 9b76e582..8e090d3a 100644
  	orchestration?: Usage["orchestration"];
  }
  
-@@ -567,6 +580,7 @@ export function calculateOpenAIUsageAccounting(accounting: OpenAIUsageAccounting
+@@ -612,6 +625,7 @@ export function calculateOpenAIUsageAccounting(accounting: OpenAIUsageAccounting
  		cacheWrite,
  		totalTokens: input + accounting.outputTokens + accounting.cachedTokens + cacheWrite,
  		...(accounting.reasoningTokens > 0 ? { reasoningTokens: accounting.reasoningTokens } : {}),
@@ -486,10 +489,10 @@ index 36623166..49583d91 100644
  			maxOutputTokens: 1024,
  			temperature: 0.2,
 diff --git a/packages/ai/test/auth-gateway-openai-chat.test.ts b/packages/ai/test/auth-gateway-openai-chat.test.ts
-index 36fb3570..3100ca9b 100644
+index d4fa8354..fa83bd89 100644
 --- a/packages/ai/test/auth-gateway-openai-chat.test.ts
 +++ b/packages/ai/test/auth-gateway-openai-chat.test.ts
-@@ -269,7 +269,8 @@ describe("auth-gateway openai-chat: encodeResponse", () => {
+@@ -280,7 +280,8 @@ describe("auth-gateway openai-chat: encodeResponse", () => {
  			],
  			usage: {
  				prompt_tokens: 20,
@@ -500,10 +503,10 @@ index 36fb3570..3100ca9b 100644
  				total_tokens: 40,
  			},
 diff --git a/packages/ai/test/auth-gateway-openai-responses.test.ts b/packages/ai/test/auth-gateway-openai-responses.test.ts
-index 5021fbc7..862d530b 100644
+index ddbc76a9..a5aaef8c 100644
 --- a/packages/ai/test/auth-gateway-openai-responses.test.ts
 +++ b/packages/ai/test/auth-gateway-openai-responses.test.ts
-@@ -662,7 +662,8 @@ describe("openai-responses encodeResponse", () => {
+@@ -690,7 +690,8 @@ describe("openai-responses encodeResponse", () => {
  			created_at: 1_700_000_000,
  			usage: {
  				input_tokens: 20,
@@ -716,13 +719,13 @@ index 00000000..ab978a4f
 +	});
 +});
 diff --git a/packages/catalog/src/types.ts b/packages/catalog/src/types.ts
-index 1a69ee51..c3e00c2f 100644
+index 8532fb29..1a92a6af 100644
 --- a/packages/catalog/src/types.ts
 +++ b/packages/catalog/src/types.ts
-@@ -298,6 +298,21 @@ export interface Usage {
- 	 * token, and on transcripts recorded before the frame was read.
+@@ -314,6 +314,21 @@ export interface Usage {
+ 	 * producing or billing anything.
  	 */
- 	aiuMissing?: boolean;
+ 	tokensMissing?: boolean;
 +	/**
 +	 * True when the provider reported a cache-write count, even zero. Lets the
 +	 * gateway forward a reported 0 instead of omitting an unknown value.
@@ -742,52 +745,183 @@ index 1a69ee51..c3e00c2f 100644
  		input: number;
  		output: number;
 diff --git a/packages/coding-agent/src/modes/rpc/wire/content.ts b/packages/coding-agent/src/modes/rpc/wire/content.ts
-index e9c8562f..4b8becbf 100644
+index 732bc435..42327ebf 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/content.ts
 +++ b/packages/coding-agent/src/modes/rpc/wire/content.ts
-@@ -77,6 +77,9 @@ export const messageDefs = {
+@@ -90,6 +90,9 @@ export const messageDefs = {
  		"contextTokens?": "number.integer",
  		"premiumRequests?": "number",
  		"reasoningTokens?": "number.integer",
-+		"cacheWriteReported?": "boolean",
-+		"reportedCost?": "number",
-+		"byokFee?": "boolean",
++		"cacheWriteReported?": doc("boolean", "The provider reported a cache-write count, even zero."),
++		"reportedCost?": doc("number", "The upstream's own USD charge for this call, when it reported one."),
++		"byokFee?": doc("boolean", "The upstream reported only a bring-your-own-key fee, not the inference cost."),
  		"orchestration?": JSON_OBJECT,
  		"cttl?": JSON_OBJECT,
  		"server?": JSON_OBJECT,
 diff --git a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
-index 6657f219..7e7d7be0 100644
+index 9ebe6326..2b0d38fa 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
 +++ b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
-@@ -85,6 +85,9 @@ export interface Usage {
+@@ -97,6 +97,12 @@ export interface Usage {
  	contextTokens?: number;
  	premiumRequests?: number;
  	reasoningTokens?: number;
++	/** The provider reported a cache-write count, even zero. */
 +	cacheWriteReported?: boolean;
++	/** The upstream's own USD charge for this call, when it reported one. */
 +	reportedCost?: number;
++	/** The upstream reported only a bring-your-own-key fee, not the inference cost. */
 +	byokFee?: boolean;
  	orchestration?: Record<string, unknown>;
  	cttl?: Record<string, unknown>;
  	server?: Record<string, unknown>;
 diff --git a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
-index d1bcc0c7..8f9f8b35 100644
+index 9915e3e8..e1a0fb53 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
 +++ b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
-@@ -1183,6 +1183,15 @@
+@@ -1220,6 +1220,18 @@
  				"reasoningTokens": {
  					"type": "integer"
  				},
 +				"cacheWriteReported": {
-+					"type": "boolean"
++					"type": "boolean",
++					"description": "The provider reported a cache-write count, even zero."
 +				},
 +				"reportedCost": {
-+					"type": "number"
++					"type": "number",
++					"description": "The upstream's own USD charge for this call, when it reported one."
 +				},
 +				"byokFee": {
-+					"type": "boolean"
++					"type": "boolean",
++					"description": "The upstream reported only a bring-your-own-key fee, not the inference cost."
 +				},
  				"orchestration": {
  					"type": "object",
  					"properties": {},
+diff --git a/sdk/go/omp-rpc/wire.go b/sdk/go/omp-rpc/wire.go
+index 2638f781..4784d5ba 100644
+--- a/sdk/go/omp-rpc/wire.go
++++ b/sdk/go/omp-rpc/wire.go
+@@ -528,20 +528,26 @@ func (v UsageCost) MarshalJSON() ([]byte, error) {
+ }
+ 
+ type Usage struct {
+-	Input           int64                      `json:"input"`
+-	Output          int64                      `json:"output"`
+-	CacheRead       int64                      `json:"cacheRead"`
+-	CacheWrite      int64                      `json:"cacheWrite"`
+-	TotalTokens     int64                      `json:"totalTokens"`
+-	Cost            UsageCost                  `json:"cost"`
+-	ContextTokens   *int64                     `json:"contextTokens,omitempty"`
+-	PremiumRequests *float64                   `json:"premiumRequests,omitempty"`
+-	ReasoningTokens *int64                     `json:"reasoningTokens,omitempty"`
+-	Orchestration   map[string]json.RawMessage `json:"orchestration,omitempty"`
+-	Cttl            map[string]json.RawMessage `json:"cttl,omitempty"`
+-	Server          map[string]json.RawMessage `json:"server,omitempty"`
+-	Credits         map[string]json.RawMessage `json:"credits,omitempty"`
+-	Aiu             map[string]json.RawMessage `json:"aiu,omitempty"`
++	Input           int64     `json:"input"`
++	Output          int64     `json:"output"`
++	CacheRead       int64     `json:"cacheRead"`
++	CacheWrite      int64     `json:"cacheWrite"`
++	TotalTokens     int64     `json:"totalTokens"`
++	Cost            UsageCost `json:"cost"`
++	ContextTokens   *int64    `json:"contextTokens,omitempty"`
++	PremiumRequests *float64  `json:"premiumRequests,omitempty"`
++	ReasoningTokens *int64    `json:"reasoningTokens,omitempty"`
++	// The provider reported a cache-write count, even zero.
++	CacheWriteReported *bool `json:"cacheWriteReported,omitempty"`
++	// The upstream's own USD charge for this call, when it reported one.
++	ReportedCost *float64 `json:"reportedCost,omitempty"`
++	// The upstream reported only a bring-your-own-key fee, not the inference cost.
++	ByokFee       *bool                      `json:"byokFee,omitempty"`
++	Orchestration map[string]json.RawMessage `json:"orchestration,omitempty"`
++	Cttl          map[string]json.RawMessage `json:"cttl,omitempty"`
++	Server        map[string]json.RawMessage `json:"server,omitempty"`
++	Credits       map[string]json.RawMessage `json:"credits,omitempty"`
++	Aiu           map[string]json.RawMessage `json:"aiu,omitempty"`
+ 	// The model reports AI credits and this call's billing frame never arrived.
+ 	AiuMissing *bool `json:"aiuMissing,omitempty"`
+ 	// The provider reported no token counts: they and `cost` are unknown, not zero.
+@@ -567,6 +573,9 @@ func (v *Usage) decodeFrom(raw map[string]json.RawMessage) error {
+ 	d.optional("contextTokens", &out.ContextTokens)
+ 	d.optional("premiumRequests", &out.PremiumRequests)
+ 	d.optional("reasoningTokens", &out.ReasoningTokens)
++	d.optional("cacheWriteReported", &out.CacheWriteReported)
++	d.optional("reportedCost", &out.ReportedCost)
++	d.optional("byokFee", &out.ByokFee)
+ 	d.optional("orchestration", &out.Orchestration)
+ 	d.optional("cttl", &out.Cttl)
+ 	d.optional("server", &out.Server)
+diff --git a/sdk/python/omp-rpc/src/omp_rpc/_wire.py b/sdk/python/omp-rpc/src/omp_rpc/_wire.py
+index 0a623cc6..ede76da5 100644
+--- a/sdk/python/omp-rpc/src/omp_rpc/_wire.py
++++ b/sdk/python/omp-rpc/src/omp_rpc/_wire.py
+@@ -288,6 +288,12 @@ class Usage(TypedDict):
+     contextTokens: NotRequired[int]
+     premiumRequests: NotRequired[float]
+     reasoningTokens: NotRequired[int]
++    cacheWriteReported: NotRequired[bool]
++    """The provider reported a cache-write count, even zero."""
++    reportedCost: NotRequired[float]
++    """The upstream's own USD charge for this call, when it reported one."""
++    byokFee: NotRequired[bool]
++    """The upstream reported only a bring-your-own-key fee, not the inference cost."""
+     orchestration: NotRequired[JsonObject]
+     cttl: NotRequired[JsonObject]
+     server: NotRequired[JsonObject]
+diff --git a/sdk/rust/omp-rpc/src/wire.rs b/sdk/rust/omp-rpc/src/wire.rs
+index 274be645..0d6b9032 100644
+--- a/sdk/rust/omp-rpc/src/wire.rs
++++ b/sdk/rust/omp-rpc/src/wire.rs
+@@ -757,6 +757,12 @@ pub struct Usage {
+ 	pub context_tokens: Option<i64>,
+ 	pub premium_requests: Option<f64>,
+ 	pub reasoning_tokens: Option<i64>,
++	/// The provider reported a cache-write count, even zero.
++	pub cache_write_reported: Option<bool>,
++	/// The upstream's own USD charge for this call, when it reported one.
++	pub reported_cost: Option<f64>,
++	/// The upstream reported only a bring-your-own-key fee, not the inference cost.
++	pub byok_fee: Option<bool>,
+ 	pub orchestration: Option<Map<String, Value>>,
+ 	pub cttl: Option<Map<String, Value>>,
+ 	pub server: Option<Map<String, Value>>,
+@@ -800,6 +806,15 @@ impl Serialize for Usage {
+ 		if let Some(value) = &self.reasoning_tokens {
+ 			map.serialize_entry("reasoningTokens", value)?;
+ 		}
++		if let Some(value) = &self.cache_write_reported {
++			map.serialize_entry("cacheWriteReported", value)?;
++		}
++		if let Some(value) = &self.reported_cost {
++			map.serialize_entry("reportedCost", value)?;
++		}
++		if let Some(value) = &self.byok_fee {
++			map.serialize_entry("byokFee", value)?;
++		}
+ 		if let Some(value) = &self.orchestration {
+ 			map.serialize_entry("orchestration", value)?;
+ 		}
+@@ -832,6 +847,9 @@ impl Serialize for Usage {
+ 				"contextTokens" if self.context_tokens.is_some() => continue,
+ 				"premiumRequests" if self.premium_requests.is_some() => continue,
+ 				"reasoningTokens" if self.reasoning_tokens.is_some() => continue,
++				"cacheWriteReported" if self.cache_write_reported.is_some() => continue,
++				"reportedCost" if self.reported_cost.is_some() => continue,
++				"byokFee" if self.byok_fee.is_some() => continue,
+ 				"orchestration" if self.orchestration.is_some() => continue,
+ 				"cttl" if self.cttl.is_some() => continue,
+ 				"server" if self.server.is_some() => continue,
+@@ -860,6 +878,9 @@ impl<'de> Deserialize<'de> for Usage {
+ 			context_tokens: take(&mut extra, "contextTokens"),
+ 			premium_requests: take(&mut extra, "premiumRequests"),
+ 			reasoning_tokens: take(&mut extra, "reasoningTokens"),
++			cache_write_reported: take(&mut extra, "cacheWriteReported"),
++			reported_cost: take(&mut extra, "reportedCost"),
++			byok_fee: take(&mut extra, "byokFee"),
+ 			orchestration: take(&mut extra, "orchestration"),
+ 			cttl: take(&mut extra, "cttl"),
+ 			server: take(&mut extra, "server"),
 
-base-commit: b28a3d938dfc2dc51a94c4e068e7f5041f77379a
+base-commit: 5ab17fa19e9128932c8cf8a923704e82870fd913
