@@ -67,7 +67,7 @@ index 7d50375a..87723dea 100644
  
  /** The route options a request's credential lookups read. */
 diff --git a/packages/ai/src/auth-gateway/http.ts b/packages/ai/src/auth-gateway/http.ts
-index 1c51317b..e9169e95 100644
+index 311cd05a..f3ec0446 100644
 --- a/packages/ai/src/auth-gateway/http.ts
 +++ b/packages/ai/src/auth-gateway/http.ts
 @@ -307,6 +307,84 @@ export function resolveClientIdentity(headers: Headers): ClientUsageIdentity {
@@ -156,7 +156,7 @@ index 1c51317b..e9169e95 100644
   * Priority order for resolving a client-supplied prompt-cache identity. The
   * first non-empty value wins. When none are present, the gateway derives a
 diff --git a/packages/ai/src/auth-gateway/index.ts b/packages/ai/src/auth-gateway/index.ts
-index beb110d4..eb21f257 100644
+index 10beb2c2..8e0da608 100644
 --- a/packages/ai/src/auth-gateway/index.ts
 +++ b/packages/ai/src/auth-gateway/index.ts
 @@ -1,6 +1,7 @@
@@ -166,7 +166,7 @@ index beb110d4..eb21f257 100644
 +export * from "./request-log";
  export * from "./session-state";
  export * from "./stdio";
- export * from "./server";
+ export * from "./tunnel";
 diff --git a/packages/ai/src/auth-gateway/request-log.ts b/packages/ai/src/auth-gateway/request-log.ts
 new file mode 100644
 index 00000000..74a02265
@@ -326,7 +326,7 @@ index 00000000..74a02265
 +	};
 +}
 diff --git a/packages/ai/src/auth-gateway/server.ts b/packages/ai/src/auth-gateway/server.ts
-index 5f0b30b4..4512eacc 100644
+index 1c50a37d..c6d925e1 100644
 --- a/packages/ai/src/auth-gateway/server.ts
 +++ b/packages/ai/src/auth-gateway/server.ts
 @@ -11,6 +11,7 @@
@@ -337,7 +337,7 @@ index 5f0b30b4..4512eacc 100644
   *   GET  /v1/credentials/check             → per-credential auth probe (diagnose 401s in a multi-account pool)
   *   GET  /v1/models                        → list known models from the registry
   *   GET  /v1/pi/models                     → the same catalog as pi-native model specs (pi-native clients' rosters)
-@@ -69,8 +70,11 @@ import {
+@@ -71,8 +72,11 @@ import {
  	noStoreErrorResponse,
  	readBearerToken,
  	resolveClientIdentity,
@@ -349,7 +349,7 @@ index 5f0b30b4..4512eacc 100644
  import { handleEmbeddings } from "./routes/embeddings";
  import { handleImageEdits, handleImageGenerations } from "./routes/images";
  import { handleRerank } from "./routes/rerank";
-@@ -354,6 +358,60 @@ interface GatewayTurnWire {
+@@ -357,6 +361,60 @@ interface GatewayTurnWire {
  	encodeStream: (events: AssistantMessageEventStream, control: AuthGatewayStreamControl) => ReadableStream<Uint8Array>;
  }
  
@@ -410,7 +410,7 @@ index 5f0b30b4..4512eacc 100644
  /** A resolved chat turn: credential, provider-state lease and stream options already in place. */
  interface GatewayTurn {
  	bootOpts: AuthGatewayRouteOptions;
-@@ -370,6 +428,14 @@ interface GatewayTurn {
+@@ -373,6 +431,14 @@ interface GatewayTurn {
  	startedAt: number;
  	peer: string;
  	wire: GatewayTurnWire;
@@ -425,7 +425,7 @@ index 5f0b30b4..4512eacc 100644
  }
  
  /**
-@@ -390,12 +456,20 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
+@@ -393,12 +459,20 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
  		stream: turn.stream,
  		peer,
  		...gatewayRequestLogFields(bootOpts, turn.apiKey),
@@ -447,7 +447,7 @@ index 5f0b30b4..4512eacc 100644
  			recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined);
  			if (message.stopReason === "aborted" || message.stopReason === "error") {
  				const errorMessage =
-@@ -446,6 +520,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
+@@ -449,6 +523,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
  			if (controller.signal.aborted) return aborted();
  			events = streamSimple(model, context, streamOpts);
  		} catch (error) {
@@ -455,7 +455,7 @@ index 5f0b30b4..4512eacc 100644
  			const classified = classifyGatewayError(error);
  			logger.warn("auth-gateway streamSimple threw", { format: wire.label, error: classified.message, peer });
  			return wire.errorResponse(classified.status, classified.type, classified.message);
-@@ -453,8 +528,12 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
+@@ -456,8 +531,12 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
  		if (controller.signal.aborted) return aborted();
  		void events
  			.result()
@@ -470,7 +470,7 @@ index 5f0b30b4..4512eacc 100644
  			)
  			.catch(() => {})
  			.finally(settle);
-@@ -492,6 +571,7 @@ async function handleFormatEndpoint(
+@@ -495,6 +574,7 @@ async function handleFormatEndpoint(
  	req: Request,
  	peer: string,
  	sessionStates: AuthGatewaySessionStateStore,
@@ -478,7 +478,7 @@ index 5f0b30b4..4512eacc 100644
  ): Promise<Response> {
  	const begun = await beginGatewayJsonRequest(req, route.module.formatError);
  	if (begun instanceof Response) return begun;
-@@ -515,6 +595,7 @@ async function handleFormatEndpoint(
+@@ -518,6 +598,7 @@ async function handleFormatEndpoint(
  	const kindRejection = chatRouteRejection(model);
  	if (kindRejection) return route.module.formatError(400, "invalid_request_error", kindRejection);
  	const client = resolveClientIdentity(req.headers);
@@ -486,7 +486,7 @@ index 5f0b30b4..4512eacc 100644
  
  	// Parse the wire-format request BEFORE resolving the credential so we
  	// have a stable per-conversation `sessionId` to thread into AuthStorage.
-@@ -602,6 +683,7 @@ async function handleFormatEndpoint(
+@@ -618,6 +699,7 @@ async function handleFormatEndpoint(
  		client: bootOpts.client?.name,
  	});
  	streamOpts.providerSessionState = lease.states;
@@ -494,7 +494,7 @@ index 5f0b30b4..4512eacc 100644
  	streamOpts.apiKey = buildGatewayApiKeyResolver(
  		bootOpts,
  		model,
-@@ -610,7 +692,10 @@ async function handleFormatEndpoint(
+@@ -626,7 +708,10 @@ async function handleFormatEndpoint(
  		controller.signal,
  		route.label,
  		peer,
@@ -506,7 +506,7 @@ index 5f0b30b4..4512eacc 100644
  	);
  
  	return runGatewayTurn({
-@@ -627,6 +712,11 @@ async function handleFormatEndpoint(
+@@ -643,6 +728,11 @@ async function handleFormatEndpoint(
  		requestId,
  		startedAt,
  		peer,
@@ -518,7 +518,7 @@ index 5f0b30b4..4512eacc 100644
  		wire: {
  			label: route.label,
  			errorResponse: route.module.formatError,
-@@ -655,6 +745,7 @@ async function handlePiNative(
+@@ -671,6 +761,7 @@ async function handlePiNative(
  	req: Request,
  	peer: string,
  	sessionStates: AuthGatewaySessionStateStore,
@@ -526,7 +526,7 @@ index 5f0b30b4..4512eacc 100644
  ): Promise<Response> {
  	const begun = await beginGatewayJsonRequest(req, noStoreErrorResponse);
  	if (begun instanceof Response) return begun;
-@@ -676,6 +767,7 @@ async function handlePiNative(
+@@ -692,6 +783,7 @@ async function handlePiNative(
  	const kindRejection = chatRouteRejection(model);
  	if (kindRejection) return noStoreErrorResponse(400, "invalid_request_error", kindRejection);
  	const client = resolveClientIdentity(req.headers);
@@ -534,7 +534,7 @@ index 5f0b30b4..4512eacc 100644
  	// Pi-native already parsed `streamOpts.sessionId` (when set by the
  	// client); fall back to the derived key so credential-stickiness lines
  	// up with cache-prefix stickiness — same identity used for both means
-@@ -721,6 +813,7 @@ async function handlePiNative(
+@@ -737,6 +829,7 @@ async function handlePiNative(
  	};
  	normalizeGatewayThinking(model, streamOpts);
  	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
@@ -542,7 +542,7 @@ index 5f0b30b4..4512eacc 100644
  	streamOpts.apiKey = buildGatewayApiKeyResolver(
  		bootOpts,
  		model,
-@@ -729,7 +822,10 @@ async function handlePiNative(
+@@ -745,7 +838,10 @@ async function handlePiNative(
  		controller.signal,
  		"pi-native",
  		peer,
@@ -554,7 +554,7 @@ index 5f0b30b4..4512eacc 100644
  	);
  	if (model.compat && "supportsSamplingParams" in model.compat && model.compat.supportsSamplingParams === false) {
  		delete streamOpts.temperature;
-@@ -758,6 +854,11 @@ async function handlePiNative(
+@@ -774,6 +870,11 @@ async function handlePiNative(
  		requestId,
  		startedAt,
  		peer,
@@ -566,15 +566,15 @@ index 5f0b30b4..4512eacc 100644
  		wire: {
  			label: "pi-native",
  			errorResponse: noStoreErrorResponse,
-@@ -867,6 +968,7 @@ const VIDEO_JOB_PATH = /^\/v1\/videos\/([^/]+)(\/content)?$/;
- // Dynamic video IDs and unknown paths may carry credentials.
+@@ -884,6 +985,7 @@ const VIDEO_JOB_PATH = /^\/v1\/videos\/([^/]+)(\/content)?$/;
  const LOGGABLE_PATHS: Record<string, true> = {
+ 	"/v1/tunnel": true,
  	"/v1/usage": true,
 +	"/v1/usage/requests": true,
  	"/v1/credentials/check": true,
  	"/v1/pi/stream": true,
  	"/v1/systemone": true,
-@@ -904,7 +1006,7 @@ export interface AuthGatewayRouter {
+@@ -924,7 +1026,7 @@ export interface AuthGatewayRouter {
  	close(): void;
  }
  
@@ -583,7 +583,7 @@ index 5f0b30b4..4512eacc 100644
  const GATEWAY_WIDE_ROUTE = "client tokens cannot read gateway-wide usage or credential health";
  
  /**
-@@ -935,6 +1037,7 @@ function scopeRouteOptions(opts: AuthGatewayRouteOptions, client: AuthGatewayCli
+@@ -955,6 +1057,7 @@ function scopeRouteOptions(opts: AuthGatewayRouteOptions, client: AuthGatewayCli
   */
  export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): AuthGatewayRouter {
  	const sessionStates = new AuthGatewaySessionStateStore();
@@ -591,7 +591,7 @@ index 5f0b30b4..4512eacc 100644
  	const route = async (req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response> => {
  		const pathname = new URL(req.url).pathname;
  		const opts = client ? scopeRouteOptions(hostOpts, client) : hostOpts;
-@@ -947,6 +1050,15 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
+@@ -967,6 +1070,15 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
  				return await handleUsage(opts, req.signal);
  			}
  
@@ -607,7 +607,7 @@ index 5f0b30b4..4512eacc 100644
  			// Per-credential auth probe — diagnoses which row in a multi-account
  			// pool is producing 401s. Aggregated `/v1/usage` silently drops failed
  			// credentials, so we need a separate endpoint that captures errors.
-@@ -958,13 +1070,13 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
+@@ -978,13 +1090,13 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
  			// Provider-format dispatch.
  			const formatRoute = FORMAT_ROUTES[pathname];
  			if (formatRoute && req.method === "POST") {
@@ -830,10 +830,10 @@ index a2b82e73..243f204a 100644
  	 * Handle a pre-stream failure of the planned request. Returns how to resend
  	 * it when the server refused it for a thread reason; `undefined` leaves the
 diff --git a/packages/ai/src/providers/anthropic.ts b/packages/ai/src/providers/anthropic.ts
-index 75e177aa..0792b8e0 100644
+index d2269cde..7cf85475 100644
 --- a/packages/ai/src/providers/anthropic.ts
 +++ b/packages/ai/src/providers/anthropic.ts
-@@ -1379,15 +1379,27 @@ function reportedDropKey(params: MessageCreateParamsStreaming, path: string | un
+@@ -1399,15 +1399,27 @@ function reportedDropKey(params: MessageCreateParamsStreaming, path: string | un
  	return `path:${path}`;
  }
  
@@ -864,7 +864,7 @@ index 75e177aa..0792b8e0 100644
  }
  
  /** Record server-reported input rewrites; `drop_block` re-drops the same blocks each request, so only new ones warn. */
-@@ -1397,6 +1409,7 @@ function applyReportedInputTransformations(
+@@ -1417,6 +1429,7 @@ function applyReportedInputTransformations(
  	seen: Set<string>,
  	params: MessageCreateParamsStreaming,
  	state: AnthropicProviderSessionState | undefined,
@@ -872,7 +872,7 @@ index 75e177aa..0792b8e0 100644
  	replace = false,
  ): void {
  	if (value === undefined || value === null) return;
-@@ -1427,11 +1440,12 @@ function applyReportedInputTransformations(
+@@ -1447,11 +1460,12 @@ function applyReportedInputTransformations(
  		}
  		dropped.push(transformation.path);
  	}
@@ -886,7 +886,7 @@ index 75e177aa..0792b8e0 100644
  		});
  	}
  }
-@@ -2178,6 +2192,14 @@ const streamAnthropicOnce = (
+@@ -2229,6 +2243,14 @@ const streamAnthropicOnce = (
  				// `params` stays the full body every retry rung and the refusal credit
  				// read; only the wire sees the thread shape, with its beta.
  				const threadRequest = threadTurn?.plan(params, sentBetaHeader);
@@ -901,7 +901,7 @@ index 75e177aa..0792b8e0 100644
  				const wireParams = threadRequest?.body ?? params;
  				if (threadTurn && rawRequestDump) rawRequestDump.body = wireParams;
  				let requestHeaders = threadRequest ? withBeta(messageThreadsBeta) : perRequestHeaders;
-@@ -2357,6 +2379,7 @@ const streamAnthropicOnce = (
+@@ -2408,6 +2430,7 @@ const streamAnthropicOnce = (
  								seenInputTransformations,
  								params,
  								providerSessionState,
@@ -909,7 +909,7 @@ index 75e177aa..0792b8e0 100644
  							);
  							if (startMessage?.usage) {
  								setAnthropicUsageCounts(output.usage, startMessage.usage);
-@@ -2567,6 +2590,7 @@ const streamAnthropicOnce = (
+@@ -2618,6 +2641,7 @@ const streamAnthropicOnce = (
  								seenInputTransformations,
  								params,
  								providerSessionState,
@@ -917,7 +917,7 @@ index 75e177aa..0792b8e0 100644
  								true,
  							);
  							const rawStopReason = delta?.stop_reason;
-@@ -2981,6 +3005,25 @@ const streamAnthropicOnce = (
+@@ -3052,6 +3076,25 @@ const streamAnthropicOnce = (
  					!retained.some(block => block.type === "fallback");
  				const messageId = output.responseId;
  				const message = continuable && messageId ? replayResponse?.(withRetained(retained)) : undefined;

@@ -34,10 +34,10 @@ Amp-Thread-ID: https://ampcode.com/threads/T-01a21294-5968-75ff-96f8-d8cf54ca52a
  create mode 100644 packages/ai/test/anthropic-left-out-thinking-caching.test.ts
 
 diff --git a/packages/ai/src/providers/anthropic.ts b/packages/ai/src/providers/anthropic.ts
-index fb5874dc..75e177aa 100644
+index e612de57..d2269cde 100644
 --- a/packages/ai/src/providers/anthropic.ts
 +++ b/packages/ai/src/providers/anthropic.ts
-@@ -3472,8 +3472,54 @@ const ANTHROPIC_MAX_BREAKPOINTS = 4;
+@@ -3559,8 +3559,54 @@ const ANTHROPIC_MAX_BREAKPOINTS = 4;
  const ANTHROPIC_DECIMATION_INTERVAL = 15;
  
  /**
@@ -94,7 +94,7 @@ index fb5874dc..75e177aa 100644
   */
  function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?: AnthropicCacheControl): void {
  	if (!cacheControl) return;
-@@ -3522,6 +3568,8 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
+@@ -3609,6 +3655,8 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
  		}
  	};
  	if (trailingCandidates.length > 0) decorate(trailingCandidates[0]);

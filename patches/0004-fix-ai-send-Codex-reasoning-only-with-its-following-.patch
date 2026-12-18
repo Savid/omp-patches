@@ -32,13 +32,13 @@ Upstream-Status: Pending
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  packages/ai/src/provider-session-state.ts     |   2 +
- .../src/providers/openai-codex-responses.ts   |  66 ++++-
+ .../src/providers/openai-codex-responses.ts   |  59 +++-
  .../ai/src/providers/openai-codex-state.ts    |   6 +-
  .../openai-codex/replayed-reasoning.ts        |  73 +++++
  .../src/providers/openai-responses-server.ts  |  20 +-
  packages/ai/src/providers/openai-shared.ts    |  23 ++
  ...uth-gateway-codex-reasoning-replay.test.ts | 271 +++++++++++++++++-
- 7 files changed, 433 insertions(+), 28 deletions(-)
+ 7 files changed, 426 insertions(+), 28 deletions(-)
  create mode 100644 packages/ai/src/providers/openai-codex/replayed-reasoning.ts
 
 diff --git a/packages/ai/src/provider-session-state.ts b/packages/ai/src/provider-session-state.ts
@@ -55,10 +55,10 @@ index 50db8a61..f935e048 100644
   *   server-side workflow plus socket, and the switch happens *inside* the
   *   request that may still be resuming it. Tearing it down here would abort the
 diff --git a/packages/ai/src/providers/openai-codex-responses.ts b/packages/ai/src/providers/openai-codex-responses.ts
-index 1d3c214f..056a3c4b 100644
+index 43730914..805baac5 100644
 --- a/packages/ai/src/providers/openai-codex-responses.ts
 +++ b/packages/ai/src/providers/openai-codex-responses.ts
-@@ -105,6 +105,11 @@ import {
+@@ -106,6 +106,11 @@ import {
  	planSteeredRequest,
  	toSteerInputItems,
  } from "./openai-codex/live-steering";
@@ -70,7 +70,7 @@ index 1d3c214f..056a3c4b 100644
  import { CodexApiError } from "./openai-codex/response-handler";
  import { getCodexAttestationHeader } from "./openai-codex-attestation";
  import { applyFinalizeResult, stampStreamTiming } from "./assistant-stream";
-@@ -153,6 +158,7 @@ import {
+@@ -154,6 +159,7 @@ import {
  	convertResponsesAssistantMessage,
  	convertResponsesInputContent,
  	createSequentialCutoffSummaryState,
@@ -78,7 +78,7 @@ index 1d3c214f..056a3c4b 100644
  	encodeResponsesToolCallId,
  	encodeTextSignatureV1,
  	escapeReplayedControlTokens,
-@@ -482,6 +488,8 @@ export interface CodexProviderSessionState extends ProviderSessionState {
+@@ -485,6 +491,8 @@ export interface CodexProviderSessionState extends ProviderSessionState {
  	metadataSessions: Map<string, CodexMetadataSessionState>;
  	/** `configuration_update` effort baselines, keyed by model + session. */
  	effortControls: Map<string, OpenAIEffortControlState<ReasoningConfig["effort"]>>;
@@ -87,7 +87,7 @@ index 1d3c214f..056a3c4b 100644
  }
  
  /** Request classification encoded in Codex turn metadata. */
-@@ -1320,6 +1328,7 @@ function createCodexRequestContext(
+@@ -1343,6 +1351,7 @@ function createCodexRequestContext(
  	};
  
  	const providerSessionState = getCodexProviderSessionState(options?.providerSessionState);
@@ -95,15 +95,15 @@ index 1d3c214f..056a3c4b 100644
  	const isolatedTransportState =
  		contextOptions.isolateCompactionTransport && options?.codexCompaction
  			? createCodexProviderSessionState()
-@@ -1573,11 +1582,25 @@ async function openInitialCodexEventStream(
+@@ -1609,13 +1618,25 @@ async function openInitialCodexEventStream(
  	} else if (websocketState) {
  		releaseIdleCodexWebSocket(websocketState);
  	}
 -	try {
 -		return await openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
 -	} catch (error) {
--		if (!dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error)) throw error;
--		return openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
+-		if (!dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error)) {
+-			throw error;
 +	while (true) {
 +		try {
 +			return await openCodexSseTransport(
@@ -122,28 +122,25 @@ index 1d3c214f..056a3c4b 100644
 +			) {
 +				throw error;
 +			}
-+		}
+ 		}
+-		return openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
  	}
  }
  
-@@ -2774,6 +2797,9 @@ class CodexStreamProcessor {
+@@ -2818,6 +2839,9 @@ class CodexStreamProcessor {
  		if (await this.#tryDropRejectedAccessPrograms(error)) {
  			return true;
  		}
 +		if (await this.#tryDropRejectedReasoning(error)) {
 +			return true;
 +		}
- 		if (await this.#tryRecoverWhitespaceToolCallLoop(error)) {
+ 		if (await this.#tryRecoverDegenerateToolCall(error)) {
  			return true;
  		}
-@@ -2952,6 +2978,33 @@ class CodexStreamProcessor {
- 		) {
- 			return false;
- 		}
-+		await this.#replayRejectedRequest();
-+		return true;
-+	}
-+
+@@ -3000,6 +3024,27 @@ class CodexStreamProcessor {
+ 		return true;
+ 	}
+ 
 +	/**
 +	 * Replay the request without the reasoning the backend rejected (see
 +	 * `openai-codex/replayed-reasoning.ts`). The rejection arrives before any
@@ -161,24 +158,14 @@ index 1d3c214f..056a3c4b 100644
 +		) {
 +			return false;
 +		}
-+		await this.#replayRejectedRequest();
++		await this.#replayRebuiltRequest();
 +		return true;
 +	}
 +
-+	/** Send the (amended) request again from scratch on the transport in use. */
-+	async #replayRejectedRequest(): Promise<void> {
+ 	/** Discard the failed attempt and send the (rebuilt) request again on the same transport. */
+ 	async #replayRebuiltRequest(): Promise<void> {
  		this.#closeOpenBlocksForReplay();
- 		const websocketState = this.requestContext.websocketState;
- 		if (websocketState) resetCodexWebSocketAppendState(websocketState);
-@@ -2964,7 +3017,6 @@ class CodexStreamProcessor {
- 		} else {
- 			await this.#reopenSseStream(websocketState);
- 		}
--		return true;
- 	}
- 
- 	/**
-@@ -4622,7 +4674,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
+@@ -4672,7 +4717,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
  	}
  	flushPendingToolResultMedia();
  
@@ -298,7 +285,7 @@ index 00000000..036b0b22
 +	return REJECTION_PATTERN.test(error.message);
 +}
 diff --git a/packages/ai/src/providers/openai-responses-server.ts b/packages/ai/src/providers/openai-responses-server.ts
-index 47f87446..818d4f48 100644
+index 9deb0213..c4bc28a6 100644
 --- a/packages/ai/src/providers/openai-responses-server.ts
 +++ b/packages/ai/src/providers/openai-responses-server.ts
 @@ -424,23 +424,9 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
@@ -329,10 +316,10 @@ index 47f87446..818d4f48 100644
  					}
  				}
 diff --git a/packages/ai/src/providers/openai-shared.ts b/packages/ai/src/providers/openai-shared.ts
-index 695e79d6..f16c9669 100644
+index b2b8ba34..6409b8cf 100644
 --- a/packages/ai/src/providers/openai-shared.ts
 +++ b/packages/ai/src/providers/openai-shared.ts
-@@ -2946,6 +2946,29 @@ function isResponsesAssistantTurnBoundary(item: ResponseInput[number]): boolean
+@@ -2967,6 +2967,29 @@ function isResponsesAssistantTurnBoundary(item: ResponseInput[number]): boolean
  	return "role" in item && item.role !== "assistant";
  }
  

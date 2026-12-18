@@ -28,18 +28,18 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 packages/ai/test/auth-lapsing-reset-drain.test.ts
 
 diff --git a/packages/ai/src/auth/select.ts b/packages/ai/src/auth/select.ts
-index f54c6fa0..ccff1883 100644
+index fed00a4a..ccb93343 100644
 --- a/packages/ai/src/auth/select.ts
 +++ b/packages/ai/src/auth/select.ts
-@@ -43,6 +43,7 @@ import {
- import type { UsageService } from "./usage";
+@@ -42,6 +42,7 @@ import {
+ import type { KnownUsageOptions, UsageService } from "./usage";
  import {
  	isUsageLimitReached,
 +	lapsingResetDeadline,
  	normalizeUsageFraction,
  	remainingUsageFraction,
  	scopedUsageLimits,
-@@ -311,9 +312,19 @@ export class CredentialSelector {
+@@ -287,9 +288,19 @@ export class CredentialSelector {
  				hasPriorityBoost: strategy.hasPriorityBoost?.(primary, primaryUncapped, args.rankingContext) ?? false,
  				planPriority: 0,
  				secondaryUsed: normalizeUsageFraction(secondary),
@@ -61,7 +61,7 @@ index f54c6fa0..ccff1883 100644
  				orderPos,
  			});
  		}
-@@ -691,10 +702,24 @@ export class CredentialSelector {
+@@ -706,10 +717,24 @@ export class CredentialSelector {
  				serviceTierOffered,
  				secondaryUsed: strategy ? normalizeUsageFraction(secondary) : 0,
  				secondaryRequiredDrain:
@@ -89,10 +89,10 @@ index f54c6fa0..ccff1883 100644
  			});
  		}
 diff --git a/packages/ai/src/auth/usage-report.ts b/packages/ai/src/auth/usage-report.ts
-index 32064040..c1106e2c 100644
+index 300e9397..cb765e20 100644
 --- a/packages/ai/src/auth/usage-report.ts
 +++ b/packages/ai/src/auth/usage-report.ts
-@@ -360,6 +360,34 @@ export function remainingUsageFraction(
+@@ -363,6 +363,34 @@ export function remainingUsageFraction(
  	return usedFractions.length === 0 ? undefined : Math.max(0, 1 - Math.max(...usedFractions));
  }
  
@@ -127,7 +127,7 @@ index 32064040..c1106e2c 100644
  /**
   * Computes the required drain rate: `headroomFraction / remainingHours` —
   * how fast the window's remaining quota must be consumed to fully use it
-@@ -367,8 +395,15 @@ export function remainingUsageFraction(
+@@ -370,8 +398,15 @@ export function remainingUsageFraction(
   * unused = ranked first, so selection chases quota that is about to be
   * wasted ("use it or lose it"). Without a reset clock, the full window
   * duration is assumed to remain so clocked and clockless scores stay comparable.
@@ -144,7 +144,7 @@ index 32064040..c1106e2c 100644
  	const headroom = 1 - normalizeUsageFraction(limit);
  	if (headroom <= 0) return 0;
  	const resetAt = windowResetAt(limit?.window);
-@@ -377,6 +412,9 @@ export function windowRequiredDrain(limit: UsageLimit | undefined, nowMs: number
+@@ -380,6 +415,9 @@ export function windowRequiredDrain(limit: UsageLimit | undefined, nowMs: number
  	if (Number.isFinite(durationMs) && durationMs > 0) {
  		remainingMs = Math.min(remainingMs, durationMs);
  	}
