@@ -326,7 +326,7 @@ index 00000000..74a02265
 +	};
 +}
 diff --git a/packages/ai/src/auth-gateway/server.ts b/packages/ai/src/auth-gateway/server.ts
-index 1c50a37d..c6d925e1 100644
+index 0218872a..b49cb7c2 100644
 --- a/packages/ai/src/auth-gateway/server.ts
 +++ b/packages/ai/src/auth-gateway/server.ts
 @@ -11,6 +11,7 @@
@@ -574,7 +574,7 @@ index 1c50a37d..c6d925e1 100644
  	"/v1/credentials/check": true,
  	"/v1/pi/stream": true,
  	"/v1/systemone": true,
-@@ -924,7 +1026,7 @@ export interface AuthGatewayRouter {
+@@ -935,7 +1037,7 @@ export interface AuthGatewayRouter {
  	close(): void;
  }
  
@@ -583,7 +583,7 @@ index 1c50a37d..c6d925e1 100644
  const GATEWAY_WIDE_ROUTE = "client tokens cannot read gateway-wide usage or credential health";
  
  /**
-@@ -955,6 +1057,7 @@ function scopeRouteOptions(opts: AuthGatewayRouteOptions, client: AuthGatewayCli
+@@ -966,6 +1068,7 @@ function scopeRouteOptions(opts: AuthGatewayRouteOptions, client: AuthGatewayCli
   */
  export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): AuthGatewayRouter {
  	const sessionStates = new AuthGatewaySessionStateStore();
@@ -591,7 +591,7 @@ index 1c50a37d..c6d925e1 100644
  	const route = async (req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response> => {
  		const pathname = new URL(req.url).pathname;
  		const opts = client ? scopeRouteOptions(hostOpts, client) : hostOpts;
-@@ -967,6 +1070,15 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
+@@ -978,6 +1081,15 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
  				return await handleUsage(opts, req.signal);
  			}
  
@@ -607,7 +607,7 @@ index 1c50a37d..c6d925e1 100644
  			// Per-credential auth probe — diagnoses which row in a multi-account
  			// pool is producing 401s. Aggregated `/v1/usage` silently drops failed
  			// credentials, so we need a separate endpoint that captures errors.
-@@ -978,13 +1090,13 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
+@@ -989,13 +1101,13 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
  			// Provider-format dispatch.
  			const formatRoute = FORMAT_ROUTES[pathname];
  			if (formatRoute && req.method === "POST") {
@@ -830,10 +830,10 @@ index a2b82e73..243f204a 100644
  	 * Handle a pre-stream failure of the planned request. Returns how to resend
  	 * it when the server refused it for a thread reason; `undefined` leaves the
 diff --git a/packages/ai/src/providers/anthropic.ts b/packages/ai/src/providers/anthropic.ts
-index d2269cde..7cf85475 100644
+index a4ed7c77..669acda7 100644
 --- a/packages/ai/src/providers/anthropic.ts
 +++ b/packages/ai/src/providers/anthropic.ts
-@@ -1399,15 +1399,27 @@ function reportedDropKey(params: MessageCreateParamsStreaming, path: string | un
+@@ -1397,15 +1397,27 @@ function reportedDropKey(params: MessageCreateParamsStreaming, path: string | un
  	return `path:${path}`;
  }
  
@@ -864,7 +864,7 @@ index d2269cde..7cf85475 100644
  }
  
  /** Record server-reported input rewrites; `drop_block` re-drops the same blocks each request, so only new ones warn. */
-@@ -1417,6 +1429,7 @@ function applyReportedInputTransformations(
+@@ -1415,6 +1427,7 @@ function applyReportedInputTransformations(
  	seen: Set<string>,
  	params: MessageCreateParamsStreaming,
  	state: AnthropicProviderSessionState | undefined,
@@ -872,7 +872,7 @@ index d2269cde..7cf85475 100644
  	replace = false,
  ): void {
  	if (value === undefined || value === null) return;
-@@ -1447,11 +1460,12 @@ function applyReportedInputTransformations(
+@@ -1445,11 +1458,12 @@ function applyReportedInputTransformations(
  		}
  		dropped.push(transformation.path);
  	}
@@ -886,7 +886,7 @@ index d2269cde..7cf85475 100644
  		});
  	}
  }
-@@ -2229,6 +2243,14 @@ const streamAnthropicOnce = (
+@@ -2219,6 +2233,14 @@ const streamAnthropicOnce = (
  				// `params` stays the full body every retry rung and the refusal credit
  				// read; only the wire sees the thread shape, with its beta.
  				const threadRequest = threadTurn?.plan(params, sentBetaHeader);
@@ -901,7 +901,7 @@ index d2269cde..7cf85475 100644
  				const wireParams = threadRequest?.body ?? params;
  				if (threadTurn && rawRequestDump) rawRequestDump.body = wireParams;
  				let requestHeaders = threadRequest ? withBeta(messageThreadsBeta) : perRequestHeaders;
-@@ -2408,6 +2430,7 @@ const streamAnthropicOnce = (
+@@ -2398,6 +2420,7 @@ const streamAnthropicOnce = (
  								seenInputTransformations,
  								params,
  								providerSessionState,
@@ -909,7 +909,7 @@ index d2269cde..7cf85475 100644
  							);
  							if (startMessage?.usage) {
  								setAnthropicUsageCounts(output.usage, startMessage.usage);
-@@ -2618,6 +2641,7 @@ const streamAnthropicOnce = (
+@@ -2608,6 +2631,7 @@ const streamAnthropicOnce = (
  								seenInputTransformations,
  								params,
  								providerSessionState,
@@ -917,7 +917,7 @@ index d2269cde..7cf85475 100644
  								true,
  							);
  							const rawStopReason = delta?.stop_reason;
-@@ -3052,6 +3076,25 @@ const streamAnthropicOnce = (
+@@ -3042,6 +3066,25 @@ const streamAnthropicOnce = (
  					!retained.some(block => block.type === "fallback");
  				const messageId = output.responseId;
  				const message = continuable && messageId ? replayResponse?.(withRetained(retained)) : undefined;
