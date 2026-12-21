@@ -15,9 +15,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../providers/anthropic-messages-server.ts    |  22 +-
  packages/ai/src/providers/anthropic.ts        |   3 +
  .../providers/openai-chat-server-schema.ts    |   3 +
- .../ai/src/providers/openai-chat-server.ts    | 121 ++++++++++-
+ .../ai/src/providers/openai-chat-server.ts    | 118 ++++++++++-
  .../src/providers/openai-responses-server.ts  |  25 ++-
- packages/ai/src/providers/openai-shared.ts    |  16 +-
+ packages/ai/src/providers/openai-shared.ts    |  25 ++-
  packages/ai/src/utils/openrouter-headers.ts   |   2 -
  .../auth-gateway-anthropic-messages.test.ts   |   4 +-
  .../ai/test/auth-gateway-openai-chat.test.ts  |   3 +-
@@ -30,7 +30,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  sdk/go/omp-rpc/wire.go                        |  37 ++--
  sdk/python/omp-rpc/src/omp_rpc/_wire.py       |   6 +
  sdk/rust/omp-rpc/src/wire.rs                  |  21 ++
- 18 files changed, 469 insertions(+), 29 deletions(-)
+ 18 files changed, 473 insertions(+), 31 deletions(-)
  create mode 100644 packages/ai/test/auth-gateway-usage-reporting.test.ts
 
 diff --git a/packages/ai/src/providers/anthropic-messages-server.ts b/packages/ai/src/providers/anthropic-messages-server.ts
@@ -95,10 +95,10 @@ index ea53615a..7c64a270 100644
  }
  
 diff --git a/packages/ai/src/providers/anthropic.ts b/packages/ai/src/providers/anthropic.ts
-index f55162bc..e612de57 100644
+index af8ef53b..67a4a463 100644
 --- a/packages/ai/src/providers/anthropic.ts
 +++ b/packages/ai/src/providers/anthropic.ts
-@@ -899,6 +899,8 @@ function setAnthropicUsageCounts(usage: Usage, source: AnthropicWireUsage): void
+@@ -897,6 +897,8 @@ function setAnthropicUsageCounts(usage: Usage, source: AnthropicWireUsage): void
  	usage.output = source.output_tokens || 0;
  	usage.cacheRead = source.cache_read_input_tokens || 0;
  	usage.cacheWrite = source.cache_creation_input_tokens || 0;
@@ -107,7 +107,7 @@ index f55162bc..e612de57 100644
  }
  
  function sumUsageTokens(usage: Usage): void {
-@@ -2667,6 +2669,7 @@ const streamAnthropicOnce = (
+@@ -2657,6 +2659,7 @@ const streamAnthropicOnce = (
  								}
  								if (deltaUsage.cache_creation_input_tokens != null) {
  									output.usage.cacheWrite = deltaUsage.cache_creation_input_tokens;
@@ -116,13 +116,13 @@ index f55162bc..e612de57 100644
  								applyWireUsage(deltaUsage);
  							}
 diff --git a/packages/ai/src/providers/openai-chat-server-schema.ts b/packages/ai/src/providers/openai-chat-server-schema.ts
-index 6e7412a9..5278a77f 100644
+index 86d28997..9bc66c01 100644
 --- a/packages/ai/src/providers/openai-chat-server-schema.ts
 +++ b/packages/ai/src/providers/openai-chat-server-schema.ts
-@@ -139,6 +139,9 @@ export const assistantMessageSchema = type({
- 	// continuations replay the model's actual reasoning instead of a
- 	// synthesized placeholder.
- 	"reasoning_content?": "string | null",
+@@ -149,6 +149,9 @@ export const assistantMessageSchema = type({
+ 	// Opaque reasoning blocks the gateway emits (encrypted `rt1` traces as
+ 	// `redacted_thinking`); accept them back for replay.
+ 	"thinking_blocks?": thinkingBlockSchema.array().or("null"),
 +	// OpenRouter-style structured reasoning. The gateway emits Anthropic thinking
 +	// here with its signature; entries are validated where they are read.
 +	"reasoning_details?": "unknown[] | null",
@@ -130,7 +130,7 @@ index 6e7412a9..5278a77f 100644
  
  export const toolMessageSchema = type({
 diff --git a/packages/ai/src/providers/openai-chat-server.ts b/packages/ai/src/providers/openai-chat-server.ts
-index 041dca81..041a7793 100644
+index 458db760..0b1731be 100644
 --- a/packages/ai/src/providers/openai-chat-server.ts
 +++ b/packages/ai/src/providers/openai-chat-server.ts
 @@ -19,8 +19,10 @@ import type {
@@ -144,7 +144,7 @@ index 041dca81..041a7793 100644
  	Tool,
  	ToolCall,
  	ToolResultMessage,
-@@ -34,6 +36,7 @@ import {
+@@ -36,6 +38,7 @@ import {
  	type OpenAIChatToolChoice,
  	openaiChatRequestSchema,
  } from "./openai-chat-server-schema";
@@ -152,7 +152,7 @@ index 041dca81..041a7793 100644
  import { decodeDataUri } from "./openai-data-uri";
  import {
  	geminiToolCallExtraContent,
-@@ -41,10 +44,19 @@ import {
+@@ -43,10 +46,19 @@ import {
  	rawGeminiToolCallSignature,
  	storeGeminiToolCallSignature,
  } from "./openai-completions";
@@ -173,15 +173,15 @@ index 041dca81..041a7793 100644
  const UNSUPPORTED_EXPLICIT_PROMPT_CACHE_MESSAGE =
  	"openai-chat: prompt_cache_options and prompt_cache_breakpoint are unsupported by this auth-gateway route; use /v1/pi/stream with options.promptCache instead";
  
-@@ -131,6 +143,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
- 						(m.content ?? undefined) as string | OpenAIChatContentPart[] | undefined,
+@@ -134,6 +146,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
  						m.tool_calls,
  						(m as { reasoning_content?: string | null }).reasoning_content ?? undefined,
+ 						m.thinking_blocks,
 +						parseAnthropicReasoningDetails((m as { reasoning_details?: unknown[] | null }).reasoning_details),
  						data.model,
  						now,
  					),
-@@ -254,15 +267,45 @@ function parseUserLikeContent(
+@@ -257,16 +270,46 @@ function parseUserLikeContent(
  	return parts;
  }
  
@@ -213,6 +213,7 @@ index 041dca81..041a7793 100644
  	content: string | OpenAIChatContentPart[] | undefined,
  	toolCalls: OpenAIChatToolCall[] | undefined,
  	reasoningContent: string | undefined,
+ 	thinkingBlocks: OpenAIChatThinkingBlock[] | null | undefined,
 +	anthropicReasoning: AnthropicReasoningBlock[],
  	modelId: string,
  	now: number,
@@ -228,7 +229,7 @@ index 041dca81..041a7793 100644
  		// Replayed reasoning channel. The signature names the wire field so
  		// completions providers that demand exact `reasoning_content` replay
  		// (DeepSeek/Kimi) echo the model's actual reasoning back verbatim.
-@@ -299,7 +342,7 @@ function buildAssistantMessage(
+@@ -315,7 +358,7 @@ function buildAssistantMessage(
  			parts.push(call);
  		}
  	}
@@ -237,7 +238,7 @@ index 041dca81..041a7793 100644
  		role: "assistant",
  		content: parts,
  		api: "openai-completions",
-@@ -316,6 +359,18 @@ function buildAssistantMessage(
+@@ -332,6 +375,18 @@ function buildAssistantMessage(
  		stopReason: "stop",
  		timestamp: now,
  	};
@@ -256,16 +257,16 @@ index 041dca81..041a7793 100644
  }
  
  /**
-@@ -454,6 +509,8 @@ export function encodeResponse(message: AssistantMessage, requestedModelId: stri
- 		// DeepSeek-style / o-series reasoning channel.
- 		responseMessage.reasoning_content = reasoning;
+@@ -494,6 +549,8 @@ export function encodeResponse(message: AssistantMessage, requestedModelId: stri
+ 	if (encryptedTraces.length > 0) {
+ 		responseMessage.thinking_blocks = encryptedTraces.map(data => ({ type: "redacted_thinking", data }));
  	}
 +	const reasoningDetails = anthropicReasoningDetails(message);
 +	if (reasoningDetails.length > 0) responseMessage.reasoning_details = reasoningDetails;
  	if (toolCalls.length > 0) {
  		responseMessage.tool_calls = toolCalls.map(tc => {
  			const extraContent = geminiToolCallExtraContent(tc.thoughtSignature);
-@@ -498,11 +555,30 @@ function buildUsage(message: AssistantMessage): Record<string, unknown> {
+@@ -538,11 +595,30 @@ function buildUsage(message: AssistantMessage): Record<string, unknown> {
  		prompt_tokens: promptTokens,
  		completion_tokens: message.usage.output,
  		total_tokens: promptTokens + message.usage.output,
@@ -297,7 +298,7 @@ index 041dca81..041a7793 100644
  	return usage;
  }
  
-@@ -535,6 +611,34 @@ function flattenAssistant(message: AssistantMessage): {
+@@ -577,6 +653,34 @@ function flattenAssistant(message: AssistantMessage): {
  	return { text, reasoning, toolCalls };
  }
  
@@ -332,19 +333,10 @@ index 041dca81..041a7793 100644
  function isOnlyRaw(args: Record<string, unknown>): boolean {
  	for (const k in args) {
  		if (k !== "__raw") return false;
-@@ -796,7 +900,7 @@ export function encodeStream(
- 							break;
- 						}
- 
--						case "done":
-+						case "done": {
- 							finishReason =
- 								event.reason === "toolUse"
- 									? "tool_calls"
-@@ -805,11 +909,18 @@ export function encodeStream(
- 										: hasToolCalls
- 											? "tool_calls"
- 											: "stop";
+@@ -855,6 +959,12 @@ export function encodeStream(
+ 									baseChunk({ thinking_blocks: [{ type: "redacted_thinking", data }] }, null),
+ 								);
+ 							}
 +							// Signatures settle at the end of each block; send them once,
 +							// ahead of the finish chunk, for the client to replay.
 +							const reasoningDetails = anthropicReasoningDetails(event.message);
@@ -354,14 +346,8 @@ index 041dca81..041a7793 100644
  							writeSse(controller, baseChunk({}, finishReason, event.message));
  							if (includeUsage) writeUsage(controller, event.message);
  							controller.enqueue(encoder.encode("data: [DONE]\n\n"));
- 							controller.close();
- 							return;
-+						}
- 
- 						case "error": {
- 							const msg = event.error.errorMessage ?? "stream error";
 diff --git a/packages/ai/src/providers/openai-responses-server.ts b/packages/ai/src/providers/openai-responses-server.ts
-index 2f172fa7..8ee5834e 100644
+index 2fc9f691..1a54b124 100644
 --- a/packages/ai/src/providers/openai-responses-server.ts
 +++ b/packages/ai/src/providers/openai-responses-server.ts
 @@ -51,6 +51,7 @@ import {
@@ -372,7 +358,7 @@ index 2f172fa7..8ee5834e 100644
  	coerceNullMessageContentInPlace,
  	encodeTextSignatureV1,
  	parseAssistantMessagePhase,
-@@ -851,12 +852,32 @@ function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputI
+@@ -859,12 +860,32 @@ function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputI
  function buildUsage(message: AssistantMessage): Record<string, unknown> {
  	const u = message.usage;
  	const inputTokens = u.input + u.cacheRead + u.cacheWrite;
@@ -408,28 +394,41 @@ index 2f172fa7..8ee5834e 100644
  }
  
 diff --git a/packages/ai/src/providers/openai-shared.ts b/packages/ai/src/providers/openai-shared.ts
-index fa953554..b2b8ba34 100644
+index c753c1dd..276a2b1b 100644
 --- a/packages/ai/src/providers/openai-shared.ts
 +++ b/packages/ai/src/providers/openai-shared.ts
-@@ -534,7 +534,8 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
+@@ -528,7 +528,8 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
  	// carries the provider spend. Both are real charges, so add them (verified
  	// live 2026-10-02: openrouter/openai/gpt-6.1-sol returned `cost: 0,
  	// is_byok: true, cost_details.upstream_inference_cost: 6.6e-05`).
--	if (Reflect.get(rawUsage, "is_byok") === true) {
-+	let byokFeeOnly = Reflect.get(rawUsage, "is_byok") === true;
+-	if (mode === "credits" && Reflect.get(rawUsage, "is_byok") === true) {
++	let byokFeeOnly = mode === "credits" && Reflect.get(rawUsage, "is_byok") === true;
 +	if (byokFeeOnly) {
  		const details = Reflect.get(rawUsage, "cost_details");
  		const upstreamCost =
  			typeof details === "object" && details !== null ? Reflect.get(details, "upstream_inference_cost") : undefined;
-@@ -542,6 +543,7 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
+@@ -536,13 +537,17 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
  			const creditsCharge =
  				typeof reportedCost === "number" && Number.isFinite(reportedCost) && reportedCost >= 0 ? reportedCost : 0;
  			reportedCost = creditsCharge + upstreamCost;
 +			byokFeeOnly = false;
  		}
  	}
+-	applyReportedUsageCost(usage, reportedCost);
++	applyReportedUsageCost(usage, reportedCost, byokFeeOnly);
+ }
+ 
+-/** Replace an estimate with a valid total while keeping the cost components additive. */
+-export function applyReportedUsageCost(usage: Usage, reportedCost: unknown): void {
++/**
++ * Replace an estimate with a valid total while keeping the cost components additive.
++ * `byokFeeOnly`: the total is a BYOK fee without the upstream inference cost.
++ */
++export function applyReportedUsageCost(usage: Usage, reportedCost: unknown, byokFeeOnly = false): void {
  	if (typeof reportedCost !== "number" || !Number.isFinite(reportedCost) || reportedCost < 0) return;
-@@ -561,6 +563,16 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
+ 
+ 	const estimatedCost = usage.cost.total;
+@@ -559,6 +564,16 @@ export function applyReportedUsageCost(usage: Usage, reportedCost: unknown): voi
  		usage.cost.cacheWrite = 0;
  	}
  	usage.cost.total = reportedCost;
@@ -446,7 +445,7 @@ index fa953554..b2b8ba34 100644
  }
  
  /** Cache-write tokens by TTL bucket, as OpenAI Responses-family usage reports them. */
-@@ -602,6 +614,7 @@ export interface OpenAIUsageAccounting {
+@@ -600,6 +615,7 @@ export interface OpenAIUsageAccounting {
  	cacheWrite: number;
  	totalTokens: number;
  	reasoningTokens?: number;
@@ -454,7 +453,7 @@ index fa953554..b2b8ba34 100644
  	orchestration?: Usage["orchestration"];
  }
  
-@@ -622,6 +635,7 @@ export function calculateOpenAIUsageAccounting(accounting: OpenAIUsageAccounting
+@@ -620,6 +636,7 @@ export function calculateOpenAIUsageAccounting(accounting: OpenAIUsageAccounting
  		cacheWrite,
  		totalTokens: input + accounting.outputTokens + accounting.cachedTokens + cacheWrite,
  		...(accounting.reasoningTokens > 0 ? { reasoningTokens: accounting.reasoningTokens } : {}),
@@ -490,10 +489,10 @@ index 36623166..49583d91 100644
  			maxOutputTokens: 1024,
  			temperature: 0.2,
 diff --git a/packages/ai/test/auth-gateway-openai-chat.test.ts b/packages/ai/test/auth-gateway-openai-chat.test.ts
-index d4fa8354..fa83bd89 100644
+index e3e69880..0db4d449 100644
 --- a/packages/ai/test/auth-gateway-openai-chat.test.ts
 +++ b/packages/ai/test/auth-gateway-openai-chat.test.ts
-@@ -280,7 +280,8 @@ describe("auth-gateway openai-chat: encodeResponse", () => {
+@@ -340,7 +340,8 @@ describe("auth-gateway openai-chat: encodeResponse", () => {
  			],
  			usage: {
  				prompt_tokens: 20,
@@ -504,7 +503,7 @@ index d4fa8354..fa83bd89 100644
  				total_tokens: 40,
  			},
 diff --git a/packages/ai/test/auth-gateway-openai-responses.test.ts b/packages/ai/test/auth-gateway-openai-responses.test.ts
-index ddbc76a9..a5aaef8c 100644
+index c264d606..780cb93b 100644
 --- a/packages/ai/test/auth-gateway-openai-responses.test.ts
 +++ b/packages/ai/test/auth-gateway-openai-responses.test.ts
 @@ -690,7 +690,8 @@ describe("openai-responses encodeResponse", () => {
@@ -720,10 +719,10 @@ index 00000000..ab978a4f
 +	});
 +});
 diff --git a/packages/catalog/src/types.ts b/packages/catalog/src/types.ts
-index bd4f382f..a6578a01 100644
+index d97e84bb..13dfb5d1 100644
 --- a/packages/catalog/src/types.ts
 +++ b/packages/catalog/src/types.ts
-@@ -318,6 +318,21 @@ export interface Usage {
+@@ -317,6 +317,21 @@ export interface Usage {
  	 * producing or billing anything.
  	 */
  	tokensMissing?: boolean;
@@ -760,7 +759,7 @@ index 732bc435..42327ebf 100644
  		"cttl?": JSON_OBJECT,
  		"server?": JSON_OBJECT,
 diff --git a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
-index ba41ea57..2aaefdd7 100644
+index 4f1dd542..114acc6a 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
 +++ b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
 @@ -97,6 +97,12 @@ export interface Usage {
@@ -777,7 +776,7 @@ index ba41ea57..2aaefdd7 100644
  	cttl?: Record<string, unknown>;
  	server?: Record<string, unknown>;
 diff --git a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
-index 049c0f92..fe3ab500 100644
+index cdeee94d..6087f458 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
 +++ b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
 @@ -1220,6 +1220,18 @@
@@ -800,7 +799,7 @@ index 049c0f92..fe3ab500 100644
  					"type": "object",
  					"properties": {},
 diff --git a/sdk/go/omp-rpc/wire.go b/sdk/go/omp-rpc/wire.go
-index 2fe01559..0c090cd6 100644
+index aed9f6fc..03a3d46d 100644
 --- a/sdk/go/omp-rpc/wire.go
 +++ b/sdk/go/omp-rpc/wire.go
 @@ -528,20 +528,26 @@ func (v UsageCost) MarshalJSON() ([]byte, error) {
@@ -855,10 +854,10 @@ index 2fe01559..0c090cd6 100644
  	d.optional("cttl", &out.Cttl)
  	d.optional("server", &out.Server)
 diff --git a/sdk/python/omp-rpc/src/omp_rpc/_wire.py b/sdk/python/omp-rpc/src/omp_rpc/_wire.py
-index 01bfad5f..4d02134d 100644
+index 88c9ac24..9f24a0e9 100644
 --- a/sdk/python/omp-rpc/src/omp_rpc/_wire.py
 +++ b/sdk/python/omp-rpc/src/omp_rpc/_wire.py
-@@ -288,6 +288,12 @@ class Usage(TypedDict):
+@@ -294,6 +294,12 @@ class Usage(TypedDict):
      contextTokens: NotRequired[int]
      premiumRequests: NotRequired[float]
      reasoningTokens: NotRequired[int]
@@ -872,7 +871,7 @@ index 01bfad5f..4d02134d 100644
      cttl: NotRequired[JsonObject]
      server: NotRequired[JsonObject]
 diff --git a/sdk/rust/omp-rpc/src/wire.rs b/sdk/rust/omp-rpc/src/wire.rs
-index f5b88e00..5c3742a7 100644
+index fe1d16cc..dea7bbed 100644
 --- a/sdk/rust/omp-rpc/src/wire.rs
 +++ b/sdk/rust/omp-rpc/src/wire.rs
 @@ -757,6 +757,12 @@ pub struct Usage {
@@ -925,4 +924,4 @@ index f5b88e00..5c3742a7 100644
  			cttl: take(&mut extra, "cttl"),
  			server: take(&mut extra, "server"),
 
-base-commit: 2fdb99749e7c4d1a913f8b60a883197af464c559
+base-commit: 70577af35713198c959a130d1bc7b650e6d0d3ad
