@@ -1,0 +1,299 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Davis <1709934+Savid@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:40:56 +1000
+Subject: [PATCH] fix(ai): poll account usage gently
+
+Refreshing one Claude account's usage also asked for its saved resets each
+time: Anthropic's plain usage answer leaves the reset programs null, so every
+five-minute refresh sent one or two more requests per account. And a poll that
+found a whole pool stale refreshed every account at once, against an endpoint
+that rate-limits by IP.
+
+- A report reuses the saved resets it last read for up to an hour. It reads
+  them again when the account reaches or leaves a limit, which can change what
+  is usable, when a reset expires, and after a spend. A redeem still checks the
+  live offer first. A reused read drops the grants' used fractions, which
+  describe the moment they were read.
+- A poll refreshes three accounts of a provider at a time. When one is refused
+  with a 429, the accounts still queued see the hold and do not ask. Account
+  selection reads the last known usage and never waits for the queue.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ packages/ai/src/auth/usage.ts                 | 25 ++++--
+ packages/ai/src/usage/claude.ts               | 77 +++++++++++++----
+ .../ai/test/auth-storage-usage-cache.test.ts  | 83 ++++++++++++++++++-
+ 3 files changed, 163 insertions(+), 22 deletions(-)
+
+diff --git a/packages/ai/src/auth/usage.ts b/packages/ai/src/auth/usage.ts
+index 0029ef45..84fe9a5d 100644
+--- a/packages/ai/src/auth/usage.ts
++++ b/packages/ai/src/auth/usage.ts
+@@ -59,6 +59,9 @@ import {
+ 	usageReportScopeAccountId,
+ } from "./usage-report";
+ 
++/** Accounts of one provider a usage poll probes at once. */
++const USAGE_POLL_LANES = 3;
++
+ /** Convert an OAuth usage credential into a refreshable stored shape; used by probes and health. */
+ export function buildRefreshableOauthCredential(credential: UsageCredential): OAuthCredential | null {
+ 	if (!credential.accessToken || !credential.refreshToken || credential.expiresAt === undefined) {
+@@ -1144,23 +1147,31 @@ export class UsageService implements UsageApi {
+ 	}
+ 
+ 	/**
+-	 * Fetch every requested report, keeping normal polls parallel while a
+-	 * manually invalidated provider probes accounts one at a time.
++	 * Fetch every requested report. A provider's accounts share a few lanes, so
++	 * a poll that finds a whole pool stale does not reach a per-IP rate limit in
++	 * one burst, and accounts still queued when one is refused see the hold and
++	 * do not ask. A manually invalidated provider probes accounts one at a time.
+ 	 */
+ 	#fetchUsageRequests(
+ 		requests: readonly UsageRequestDescriptor[],
+ 		serializedProviders: ReadonlySet<Provider>,
+ 		background: boolean | undefined,
+ 	): Promise<Array<UsageReport | null>> {
+-		const tails = new Map<Provider, Promise<void>>();
++		const queued = new Map<Provider, number>();
++		const tails = new Map<string, Promise<void>>();
+ 		const options = { timeoutMs: this.requestTimeoutMs, background };
+ 		return Promise.all(
+ 			requests.map(request => {
+-				if (!serializedProviders.has(request.provider)) return this.#fetchUsageCached(request, options);
+-				const tail = tails.get(request.provider) ?? Promise.resolve();
+-				const current = tail.then(() => this.#fetchUsageCached(request, options));
++				const { provider } = request;
++				const position = queued.get(provider) ?? 0;
++				queued.set(provider, position + 1);
++				const lane = `${provider}\0${serializedProviders.has(provider) ? 0 : position % USAGE_POLL_LANES}`;
++				const tail = tails.get(lane);
++				const current = tail
++					? tail.then(() => this.#fetchUsageCached(request, options))
++					: this.#fetchUsageCached(request, options);
+ 				tails.set(
+-					request.provider,
++					lane,
+ 					current.then(
+ 						() => undefined,
+ 						() => undefined,
+diff --git a/packages/ai/src/usage/claude.ts b/packages/ai/src/usage/claude.ts
+index b931d3c4..d133f02d 100644
+--- a/packages/ai/src/usage/claude.ts
++++ b/packages/ai/src/usage/claude.ts
+@@ -47,6 +47,35 @@ const EXTRA_USAGE_LIMIT_ID = "anthropic:extra";
+  * the account's quota rather than an overage wallet.
+  */
+ const SPEND_ONLY_KEY = "spendOnly";
++/** Report metadata key: when the saved resets were last read upstream, and the limits exhausted then. */
++const RESETS_READ_KEY = "resetCreditsRead";
++/** Saved resets change over days, so a report reuses the last read this long. */
++const RESETS_REUSE_MS = HOUR_MS;
++
++function exhaustedLimitIds(report: UsageReport | null): string {
++	return (report?.limits ?? [])
++		.filter(limit => limit.status === "exhausted")
++		.map(limit => limit.id)
++		.sort()
++		.join(",");
++}
++
++/**
++ * Whether the previous report's saved resets still answer for `report`. Not once
++ * they are an hour old, an account reached or left a limit (which can change
++ * what is usable), or a reset expired. A spend drops them from the report.
++ */
++function reusesResetCredits(report: UsageReport | null, previous: UsageReport | undefined, nowMs: number): boolean {
++	const read = previous?.metadata?.[RESETS_READ_KEY];
++	if (!report || !previous?.resetCredits || !isRecord(read) || typeof read.at !== "number") return false;
++	const readAt = read.at;
++	if (nowMs < readAt || nowMs - readAt >= RESETS_REUSE_MS || read.exhausted !== exhaustedLimitIds(report))
++		return false;
++	return !previous.resetCredits.credits?.some(credit => {
++		const expiresAt = credit.expiresAt ? Date.parse(credit.expiresAt) : Number.NaN;
++		return expiresAt > readAt && expiresAt <= nowMs;
++	});
++}
+ 
+ /**
+  * Shared gates the payload positively declares inactive: the bucket field is
+@@ -786,17 +815,21 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
+ 	}
+ 	if (!payload || baseUrl === undefined) return null;
+ 	const report = parseClaudeUsagePayload(payload, credential, `${baseUrl}/usage`);
++	const now = Date.now();
++	const reuseResets = reusesResetCredits(report, ctx.previousReport, now);
+ 	const resetCreditList =
+ 		parseClaudeResetCreditsFromUsagePayload(payload, credential.orgId, baseUrl) ??
+-		(await listClaudeResetCredits({
+-			accessToken,
+-			accountId: credential.accountId,
+-			email: credential.email,
+-			orgId: credential.orgId,
+-			baseUrl: params.baseUrl,
+-			fetch: ctx.fetch,
+-			signal: params.signal,
+-		}));
++		(reuseResets
++			? null
++			: await listClaudeResetCredits({
++					accessToken,
++					accountId: credential.accountId,
++					email: credential.email,
++					orgId: credential.orgId,
++					baseUrl: params.baseUrl,
++					fetch: ctx.fetch,
++					signal: params.signal,
++				}));
+ 	const hasResetInventory =
+ 		resetCreditList !== null &&
+ 		(resetCreditList.availableCount > 0 ||
+@@ -835,12 +868,28 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
+ 	if (resetCreditList) {
+ 		const { orgId, baseUrl: _baseUrl, report: _report, ...resetCredits } = resetCreditList;
+ 		result.resetCredits = resetCredits;
+-		if (orgId) result.metadata = { ...result.metadata, orgId };
++		result.metadata = {
++			...result.metadata,
++			...(orgId ? { orgId } : {}),
++			[RESETS_READ_KEY]: { at: now, exhausted: exhaustedLimitIds(report) },
++		};
+ 	} else if (ctx.previousReport?.resetCredits) {
+-		// `null` means the reset probe failed (timeout, 429, malformed body), not
+-		// that the account has no saved resets. Keep the block this credential
+-		// last reported instead of dropping banked resets from the report.
+-		result.resetCredits = ctx.previousReport.resetCredits;
++		// `null` means the last read is reused, or the reset probe failed (timeout,
++		// 429, malformed body), not that the account has no saved resets. Keep the
++		// block this credential last reported instead of dropping banked resets
++		// from the report; a failed probe leaves its age alone, so the next poll retries.
++		// The used fractions a grant carried belong to that read: these limits are newer.
++		const { orgId, [RESETS_READ_KEY]: read } = ctx.previousReport.metadata ?? {};
++		const { credits, ...inventory } = ctx.previousReport.resetCredits;
++		result.resetCredits = {
++			...inventory,
++			...(credits ? { credits: credits.map(({ usedFractions: _stale, ...credit }) => credit) } : {}),
++		};
++		result.metadata = {
++			...(orgId === undefined ? {} : { orgId }),
++			...result.metadata,
++			...(read === undefined ? {} : { [RESETS_READ_KEY]: read }),
++		};
+ 	}
+ 	result.metadata = {
+ 		...result.metadata,
+diff --git a/packages/ai/test/auth-storage-usage-cache.test.ts b/packages/ai/test/auth-storage-usage-cache.test.ts
+index f1c98969..5adc74b9 100644
+--- a/packages/ai/test/auth-storage-usage-cache.test.ts
++++ b/packages/ai/test/auth-storage-usage-cache.test.ts
+@@ -117,6 +117,7 @@ function apiKeyRow(id: number, provider: string, key: string): StoredAuthCredent
+ 	return { id, provider, credential: { type: "api_key", key }, disabledCause: null };
+ }
+ 
++const DAY_MS = 86_400_000;
+ const TIER_LABELS = { opus: "Opus", fable: "Fable" };
+ 
+ function claudeLimit(windowId: "5h" | "7d", used: number, tier?: keyof typeof TIER_LABELS): UsageLimit {
+@@ -319,7 +320,7 @@ describe("AuthStorage usage cache: Claude endpoint", () => {
+ 				cedar_ember: { eligible: true, grants: [grant], next_grant_id: "grant_1" },
+ 			});
+ 		});
+-		const { store, storage } = await setup({ usageFetch });
++		const { store, storage } = await setup({ usageFetch }, [oauthRow(1, "a@example.com", Date.now() + DAY_MS)]);
+ 
+ 		const first = await firstReport(storage);
+ 		expect(first.resetCredits).toMatchObject({ availableCount: 1, nextCreditId: "grant_1" });
+@@ -327,11 +328,91 @@ describe("AuthStorage usage cache: Claude endpoint", () => {
+ 		// Anthropic rate-limits `/usage` per source IP; the plain read succeeds while the Cedar probe is refused.
+ 		probeStatus = 429;
+ 		expireCachePayloads(store);
++		const later = Date.now() + 61 * 60_000;
++		vi.spyOn(Date, "now").mockReturnValue(later);
+ 		const second = await firstReport(storage);
+ 		expect(second.fetchedAt).toBeGreaterThanOrEqual(first.fetchedAt);
+ 		expect(second.resetCredits).toMatchObject({ availableCount: 1, nextCreditId: "grant_1" });
+ 	});
+ 
++	it("reads saved resets hourly, or when an account reaches a limit, while usage keeps refreshing", async () => {
++		let now = 1_800_000_000_000;
++		vi.spyOn(Date, "now").mockImplementation(() => now);
++		let utilization = 25;
++		const requests = { usage: 0, resets: 0 };
++		const grant = {
++			id: "grant_1",
++			resets_left: 1,
++			usable_now: true,
++			clears: ["five_hour"],
++			blocking: [],
++			percent_used: { five_hour: 25 },
++		};
++		const usageFetch = routedFetch(url => {
++			const body = { five_hour: { utilization, resets_at: "2099-09-23T00:00:00Z" } };
++			if (url.pathname.endsWith("/profile")) return Response.json({ organization: { uuid: "org_1" } });
++			if (!url.pathname.endsWith("/usage")) return Response.json({});
++			if (!url.searchParams.has("cedar_ember")) {
++				requests.usage += 1;
++				return Response.json({ ...body, cedar_ember: null });
++			}
++			requests.resets += 1;
++			return Response.json({
++				...body,
++				cedar_ember: { eligible: true, grants: [grant], next_grant_id: "grant_1" },
++			});
++		});
++		const { storage } = await setup({ usageFetch }, [oauthRow(1, "a@example.com", now + DAY_MS)]);
++		for (let poll = 0; poll < 11; poll++) {
++			const { resetCredits } = await firstReport(storage);
++			expect(resetCredits?.nextCreditId).toBe("grant_1");
++			// The fractions a grant carries describe the moment it was read.
++			expect(resetCredits?.credits?.[0]?.usedFractions).toEqual(poll === 0 ? { "anthropic:5h": 0.25 } : undefined);
++			now += 5 * 60_000;
++		}
++		expect(requests).toEqual({ usage: 11, resets: 1 });
++
++		utilization = 100;
++		await firstReport(storage);
++		expect(requests.resets).toBe(2);
++		now += 5 * 60_000;
++		await firstReport(storage);
++		expect(requests.resets).toBe(2);
++		now += 56 * 60_000;
++		await firstReport(storage);
++		expect(requests.resets).toBe(3);
++	});
++
++	it("probes a stale pool a few accounts at a time and stops at the first 429", async () => {
++		const rows = Array.from({ length: 9 }, (_, index) => oauthRow(index + 1, `user${index}@example.com`));
++		const asked = new Set<string>();
++		let limited = false;
++		let active = 0;
++		let peak = 0;
++		const usageFetch = (async (input: string | URL | Request, init?: RequestInit) => {
++			const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
++			if (!url.pathname.endsWith("/usage") || url.search !== "") return Response.json({});
++			asked.add(new Headers(init?.headers).get("authorization") ?? "");
++			active += 1;
++			peak = Math.max(peak, active);
++			await Bun.sleep(1);
++			active -= 1;
++			return limited
++				? Response.json({ error: {} }, { status: 429, headers: { "retry-after": "600" } })
++				: Response.json(claudeUsageBody);
++		}) as unknown as typeof fetch;
++		const { store, storage } = await setup({ usageFetch }, rows);
++		expect(await storage.usage.reports()).toHaveLength(9);
++		expect(asked.size).toBe(9);
++		expect(peak).toBe(3);
++
++		asked.clear();
++		limited = true;
++		expireCachePayloads(store);
++		expect(await storage.usage.reports()).toHaveLength(9);
++		expect(asked.size).toBe(3);
++	});
++
+ 	it("waits a minute before re-polling Claude usage after a 429", async () => {
+ 		let now = 1_800_000_000_000;
+ 		vi.spyOn(Date, "now").mockImplementation(() => now);
