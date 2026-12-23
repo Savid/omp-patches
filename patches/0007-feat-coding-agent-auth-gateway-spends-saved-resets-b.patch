@@ -41,6 +41,13 @@ spends as soon as its horizon opens on a window 25% used; the gateway:
 - logs each wait (window-filling, next-window) once per account, by
   credential id.
 
+Saved resets change over days, so a sweep asks upstream little about them.
+Claude plans from the inventory its usage reports already carry and never
+lists the pool: listing probes every account in turn, which 15 accounts do
+not finish in the 10s allowed, and which drew failed reads on most of them
+when repeated. The redeem still checks its one account's live offer. Sweeps
+reuse a Codex listing that leaves nothing to spend for an hour.
+
 A replay of our fleet's traffic and seat state (Dec 23, 11 holiday resets
 expiring Dec 25) restored 10.9 of 11 possible seat-weeks at the recent day's
 load, against 9.2 spending as the horizon opens (48h or the default 12h);
@@ -51,10 +58,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../coding-agent/src/cli/auth-gateway-cli.ts  |  15 +-
  .../src/session/claude-auto-reset.ts          |  59 +++-
- .../coding-agent/src/session/reset-salvage.ts | 318 ++++++++++++++++++
+ .../coding-agent/src/session/reset-salvage.ts | 328 ++++++++++++++++++
  .../test/claude-auto-reset.test.ts            |  99 ++++++
- .../coding-agent/test/reset-salvage.test.ts   | 191 +++++++++++
- 5 files changed, 677 insertions(+), 5 deletions(-)
+ .../coding-agent/test/reset-salvage.test.ts   | 282 +++++++++++++++
+ 5 files changed, 778 insertions(+), 5 deletions(-)
  create mode 100644 packages/coding-agent/src/session/reset-salvage.ts
  create mode 100644 packages/coding-agent/test/reset-salvage.test.ts
 
@@ -235,10 +242,10 @@ index 6f32be56..d5eff482 100644
  			skip("window-disabled");
 diff --git a/packages/coding-agent/src/session/reset-salvage.ts b/packages/coding-agent/src/session/reset-salvage.ts
 new file mode 100644
-index 00000000..566c6659
+index 00000000..14cb0912
 --- /dev/null
 +++ b/packages/coding-agent/src/session/reset-salvage.ts
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,328 @@
 +/**
 + * Saved-reset salvage for a long-lived broker client such as
 + * `omp auth-gateway serve`, which has no session to run it.
@@ -296,6 +303,9 @@ index 00000000..566c6659
 +
 +/** How often a sweep runs. The planners' salvage horizon is hours, so minutes are plenty. */
 +export const RESET_SALVAGE_INTERVAL_MS = 5 * 60_000;
++
++/** How long sweeps reuse a Codex saved-reset listing that leaves nothing to spend. */
++const CODEX_LISTING_REUSE_MS = 60 * 60_000;
 +
 +/** The first sweep waits this long after start, so usage reports are warm. */
 +const FIRST_SWEEP_DELAY_MS = 60_000;
@@ -385,8 +395,10 @@ index 00000000..566c6659
 +		waiting.clear();
 +		for (const [accountKey, reason] of now) waiting.set(accountKey, reason);
 +	};
-+	const listing = (provider: SalvageProvider) =>
-+		storage.resets.list({ provider, baseUrlResolver, signal: AbortSignal.timeout(10_000) });
++	const listCodex = () =>
++		storage.resets.list({ provider: "openai-codex", baseUrlResolver, signal: AbortSignal.timeout(10_000) });
++	// Saved resets change over days, so sweeps share one Codex listing for a while.
++	let codexListing: { at: number; statuses: ResetCreditAccountStatus[] } | undefined;
 +
 +	async function plan(provider: SalvageProvider, reports: UsageReport[]): Promise<SalvageAction[]> {
 +		const shared = {
@@ -399,26 +411,31 @@ index 00000000..566c6659
 +			lastAttemptAtByAccount: coordinator.lastAttemptAtByAccount,
 +		};
 +		if (provider === "openai-codex") {
-+			const statuses = await listing(provider);
-+			return planCodexResetRedemptions({
-+				...shared,
-+				settings: resetPlanSettings(resetWindowModes(provider, settings), cfgCodexResets.get(settings)),
-+				identity: undefined,
-+				reports: overlayLiveResetCredits(reports, statuses),
-+			}).actions;
++			const codex = (statuses: readonly ResetCreditAccountStatus[]) =>
++				planCodexResetRedemptions({
++					...shared,
++					settings: resetPlanSettings(resetWindowModes(provider, settings), cfgCodexResets.get(settings)),
++					identity: undefined,
++					reports: overlayLiveResetCredits(reports, statuses),
++				}).actions;
++			const known = codexListing;
++			if (known && shared.nowMs - known.at < CODEX_LISTING_REUSE_MS && codex(known.statuses).length === 0) return [];
++			const statuses = await listCodex();
++			codexListing = { at: shared.nowMs, statuses };
++			return codex(statuses);
 +		}
-+		// Claude finds its candidates in the reports' reset inventory first, so a
-+		// sweep with nothing to salvage lists no account upstream.
-+		const claude = (statuses: readonly ResetCreditAccountStatus[]) =>
-+			planClaudeResetRedemptions({
-+				...shared,
-+				settings: claudePlanSettings(settings, claudeFill),
-+				reports,
-+				statuses,
-+			});
-+		const candidates = claude(claudeResetStatusesFromReports(storage.oauth.accounts(provider), reports));
-+		logWaits(candidates.skipped);
-+		return candidates.actions.length === 0 ? [] : claude(await listing(provider)).actions;
++		// Claude plans from the reset inventory its usage reports already carry, and
++		// lists nothing here: listing probes every account in turn, which a large pool
++		// neither finishes in time nor stays within the endpoint's rate limit for. The
++		// redeem checks the one account's live offer and refuses one that changed.
++		const planned = planClaudeResetRedemptions({
++			...shared,
++			settings: claudePlanSettings(settings, claudeFill),
++			reports,
++			statuses: claudeResetStatusesFromReports(storage.oauth.accounts(provider), reports),
++		});
++		logWaits(planned.skipped);
++		return planned.actions;
 +	}
 +
 +	/** Spend each action once, fenced against other processes on the same database. */
@@ -455,7 +472,7 @@ index 00000000..566c6659
 +								// Claude's redeem rechecks its exact offer; Codex's balance is rechecked here.
 +								if (provider === "openai-codex") {
 +									const balance = checkCodexBalance(
-+										await listing(provider),
++										await listCodex(),
 +										action.target.credentialId,
 +										action.availableCount,
 +									);
@@ -669,10 +686,10 @@ index d29e7a99..067a393e 100644
  	const early = status({
 diff --git a/packages/coding-agent/test/reset-salvage.test.ts b/packages/coding-agent/test/reset-salvage.test.ts
 new file mode 100644
-index 00000000..2d05668c
+index 00000000..a9d3ff02
 --- /dev/null
 +++ b/packages/coding-agent/test/reset-salvage.test.ts
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,282 @@
 +import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 +import type {
 +	AuthStorage,
@@ -743,6 +760,8 @@ index 00000000..2d05668c
 +interface Fake {
 +	storage: AuthStorage;
 +	redeemed: ResetCreditTarget[];
++	/** Providers listed upstream, one entry per call. */
++	listed: (string | undefined)[];
 +}
 +
 +function fakeStorage(
@@ -751,19 +770,73 @@ index 00000000..2d05668c
 +	outcome: ResetCreditRedeemOutcome = { ok: true, code: "reset", provider: "openai-codex" },
 +): Fake {
 +	const redeemed: ResetCreditTarget[] = [];
++	const listed: (string | undefined)[] = [];
 +	const storage = {
 +		usage: { reports: async () => [report] },
 +		resets: {
-+			list: async ({ provider }: { provider?: string }) => (provider === status.provider ? [status] : []),
++			list: async ({ provider }: { provider?: string }) => {
++				listed.push(provider);
++				return provider === status.provider ? [status] : [];
++			},
 +			redeem: async ({ target }: { target: ResetCreditTarget }) => {
 +				redeemed.push(target);
 +				return outcome;
 +			},
 +		},
-+		oauth: { accounts: () => [] },
++		oauth: {
++			accounts: (provider: string) =>
++				provider === status.provider ? [{ credentialId: status.credentialId, email: EMAIL, active: false }] : [],
++		},
 +	} as unknown as AuthStorage;
-+	return { storage, redeemed };
++	return { storage, redeemed, listed };
 +}
++
++/** A Claude account whose usage report carries one saved reset that expires before its week resets. */
++function claudeReport(weeklyUsed: number): UsageReport {
++	const now = Date.now();
++	const window = { id: "7d", label: "7 Day", durationMs: 7 * DAY, resetsAt: now + 5 * DAY };
++	const credit = {
++		id: "full-reset",
++		program: "cedar_ember",
++		remainingCount: 1,
++		usable: true,
++		requiresLimit: false,
++		clears: ["anthropic:7d"],
++		blocking: [],
++		status: "available",
++		expiresAt: new Date(now + 2 * DAY).toISOString(),
++	};
++	return {
++		provider: "anthropic",
++		fetchedAt: now,
++		limits: [
++			{
++				id: "anthropic:7d",
++				label: "Claude 7 Day",
++				scope: { provider: "anthropic" },
++				window,
++				amount: { usedFraction: weeklyUsed, unit: "percent" },
++			},
++		],
++		resetCredits: {
++			availableCount: 1,
++			redeemableCount: 1,
++			eligible: true,
++			nextCreditId: credit.id,
++			credits: [credit],
++		},
++		metadata: { email: EMAIL },
++	};
++}
++
++const claudeStatus: ResetCreditAccountStatus = {
++	provider: "anthropic",
++	credentialId: CREDENTIAL_ID,
++	email: EMAIL,
++	active: false,
++	availableCount: 1,
++	credits: [],
++};
 +
 +const consenting = (): Settings =>
 +	Settings.isolated({ "codexResets.autoRedeem5h": "yes", "codexResets.autoRedeemWeekly": "yes" });
@@ -800,6 +873,41 @@ index 00000000..2d05668c
 +
 +		expect(await salvage.sweep()).toEqual([]);
 +		expect(fake.redeemed).toHaveLength(0);
++	});
++
++	it("spends a full Claude window's reset without probing the other accounts", async () => {
++		const settings = Settings.isolated({ "claudeResets.autoRedeemWeekly": "yes" });
++		const filling = fakeStorage(claudeReport(0.6), claudeStatus);
++		expect(await createResetSalvage({ storage: filling.storage, settings, coordinator }).sweep()).toEqual([]);
++		expect(filling.listed).toEqual([]);
++
++		const full = fakeStorage(claudeReport(1), claudeStatus);
++		expect(await createResetSalvage({ storage: full.storage, settings, coordinator }).sweep()).toEqual([
++			CREDENTIAL_ID,
++		]);
++		expect(full.redeemed).toMatchObject([{ credentialId: CREDENTIAL_ID, creditId: "full-reset" }]);
++		// Listing asks upstream about every account in the pool; the redeem checks only its own.
++		expect(full.listed).toEqual([]);
++	});
++
++	it("backs off after a rate-limited Claude check instead of asking again each sweep", async () => {
++		const settings = Settings.isolated({ "claudeResets.autoRedeemWeekly": "yes" });
++		const limited = { ok: false, code: "credit_list_failed", provider: "anthropic" } as ResetCreditRedeemOutcome;
++		const fake = fakeStorage(claudeReport(1), claudeStatus, limited);
++		const salvage = createResetSalvage({ storage: fake.storage, settings, coordinator });
++		const start = Date.now();
++		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
++		await salvage.sweep();
++		clock.mockReturnValue(start + 6 * 60_000);
++		await salvage.sweep();
++		expect(fake.redeemed).toHaveLength(1);
++	});
++
++	it("reuses one Codex listing across sweeps with nothing to spend", async () => {
++		const fake = fakeStorage(codexReport(0.6), creditStatus(2 * DAY));
++		const salvage = createResetSalvage({ storage: fake.storage, settings: consenting(), coordinator });
++		for (let sweep = 0; sweep < 3; sweep++) await salvage.sweep();
++		expect(fake.listed).toEqual(["openai-codex"]);
 +	});
 +
 +	it("never spends without a `yes`, and starts nothing", async () => {
