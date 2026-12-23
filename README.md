@@ -35,6 +35,7 @@ Each patch's header says what it changes and why. Upstream status is `Pending` (
 | 0009 | ai | [auth gateway serves each chat request's usage by conversation](patches/0009-feat-ai-auth-gateway-serves-each-chat-request-s-usag.patch) | Pending |
 | 0010 | ai | [poll account usage gently](patches/0010-fix-ai-poll-account-usage-gently.patch) | Pending |
 | 0011 | ai | [auth gateway serves its account ranking and saved-reset plan](patches/0011-feat-ai-auth-gateway-serves-its-account-ranking-and-.patch) | Pending |
+| 0012 | ai | [auth gateway finishes its answers before it stops](patches/0012-feat-ai-auth-gateway-finishes-its-answers-before-it-.patch) | Pending |
 
 <!-- patches:end -->
 

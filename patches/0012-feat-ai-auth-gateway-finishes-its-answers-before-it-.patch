@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Davis <1709934+Savid@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:45:06 +1000
+Subject: [PATCH] feat(ai): auth gateway finishes its answers before it stops
+
+On SIGTERM the gateway dropped every open connection, so a restart cut each
+chat answer in flight, and its caller had to pay for the turn again.
+
+It now refuses new connections, so a proxy in front can hold or retry them,
+and gives answers in flight, over HTTP or the tunnel, up to 30 seconds to
+finish. It exits as soon as the last one does, and at once on a second
+signal. What stops the gateway must wait longer than that before
+killing it: Docker needs `stop_grace_period: 45s`.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ packages/ai/src/auth-gateway/server.ts        |  11 +-
+ packages/ai/src/auth-gateway/tunnel.ts        |   7 ++
+ packages/ai/src/auth-gateway/types.ts         |   3 +-
+ packages/ai/test/auth-gateway-drain.test.ts   | 102 ++++++++++++++++++
+ .../coding-agent/src/cli/auth-gateway-cli.ts  |  21 +++-
+ 5 files changed, 140 insertions(+), 4 deletions(-)
+ create mode 100644 packages/ai/test/auth-gateway-drain.test.ts
+
+diff --git a/packages/ai/src/auth-gateway/server.ts b/packages/ai/src/auth-gateway/server.ts
+index 0609c6f2..1b8d9adf 100644
+--- a/packages/ai/src/auth-gateway/server.ts
++++ b/packages/ai/src/auth-gateway/server.ts
+@@ -1342,7 +1342,16 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
+ 		url: `http://${boundHost}:${boundPort}`,
+ 		port: boundPort,
+ 		hostname: boundHost,
+-		close: async () => {
++		close: async (drainMs = 0) => {
++			// Refuse new connections, so a proxy holds or retries them, and let the
++			// answers in flight finish. Cutting one costs its caller the whole turn.
++			if (drainMs > 0) {
++				void server.stop(false);
++				tunnel.drain();
++				const until = performance.now() + drainMs;
++				// Bun counts requests, not the turns on a tunnel's socket.
++				while (server.pendingRequests + tunnel.activeTurns > 0 && performance.now() < until) await Bun.sleep(50);
++			}
+ 			tunnel.close();
+ 			server.stop(true);
+ 			// Drain after the listener is down: the retained provider states own
+diff --git a/packages/ai/src/auth-gateway/tunnel.ts b/packages/ai/src/auth-gateway/tunnel.ts
+index 0422bd00..f03b6ab5 100644
+--- a/packages/ai/src/auth-gateway/tunnel.ts
++++ b/packages/ai/src/auth-gateway/tunnel.ts
+@@ -143,6 +143,13 @@ export class AuthGatewayTunnel {
+ 		};
+ 	}
+ 
++	/** Turns being answered now. */
++	get activeTurns(): number {
++		let turns = 0;
++		for (const ws of this.#sockets) if (ws.data.turn) turns++;
++		return turns;
++	}
++
+ 	/** Tells every socket to go away: idle ones close now, busy ones after their turn. */
+ 	drain(): void {
+ 		for (const ws of this.#sockets) this.#goAway(ws, "drain", TunnelCloseCode.GoingAway);
+diff --git a/packages/ai/src/auth-gateway/types.ts b/packages/ai/src/auth-gateway/types.ts
+index 7b57b18a..b1b25a47 100644
+--- a/packages/ai/src/auth-gateway/types.ts
++++ b/packages/ai/src/auth-gateway/types.ts
+@@ -173,7 +173,8 @@ export interface AuthGatewayServerHandle {
+ 	url: string;
+ 	port: number;
+ 	hostname: string;
+-	close(): Promise<void>;
++	/** Stops the server: at once, or after letting answers in flight finish for up to `drainMs` while refusing new connections. */
++	close(drainMs?: number): Promise<void>;
+ 	/**
+ 	 * Replace the scoped clients. A removed or changed token is refused from
+ 	 * the next request on; a request already in flight keeps the models and
+diff --git a/packages/ai/test/auth-gateway-drain.test.ts b/packages/ai/test/auth-gateway-drain.test.ts
+new file mode 100644
+index 00000000..a480c53f
+--- /dev/null
++++ b/packages/ai/test/auth-gateway-drain.test.ts
+@@ -0,0 +1,102 @@
++import { expect, test } from "bun:test";
++import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
++import { DeltaTunnelSessions } from "@oh-my-pi/pi-ai/providers/delta-tunnel-session";
++import { tunnelFetch } from "@oh-my-pi/pi-ai/utils/tunnel-fetch";
++import { GW_HEADERS, startGateway } from "./helpers/tai7";
++
++const MODEL = getBundledModels("anthropic").find(candidate => candidate.id.includes("sonnet"))!;
++
++/** A gateway whose upstream answers a chat with "hello", then holds the stream open until `finish()`. */
++async function streamingGateway(options: { tunnel?: boolean } = {}) {
++	const finish = Promise.withResolvers<void>();
++	const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
++	const opening =
++		event("message_start", { message: { id: "msg_1", role: "assistant", content: [], usage: { input_tokens: 1 } } }) +
++		event("content_block_start", { index: 0, content_block: { type: "text", text: "" } }) +
++		event("content_block_delta", { index: 0, delta: { type: "text_delta", text: "hello" } });
++	const ending =
++		event("content_block_stop", { index: 0 }) +
++		event("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } }) +
++		event("message_stop", {});
++	const gateway = await startGateway({
++		keys: { anthropic: "test-key" },
++		models: [MODEL],
++		upstream: () => {
++			const encoder = new TextEncoder();
++			const body = new ReadableStream<Uint8Array>({
++				async start(controller) {
++					controller.enqueue(encoder.encode(opening));
++					await finish.promise;
++					controller.enqueue(encoder.encode(ending));
++					controller.close();
++				},
++			});
++			return new Response(body, { headers: { "content-type": "text/event-stream" } });
++		},
++	});
++	const sessions = new DeltaTunnelSessions();
++	const send = options.tunnel ? tunnelFetch(fetch, { url: `${gateway.url}/v1/tunnel` }, sessions) : fetch;
++	const response = await send(`${gateway.url}/v1/messages`, {
++		method: "POST",
++		headers: { ...GW_HEADERS, "x-session-id": "session-1" },
++		body: JSON.stringify({
++			model: MODEL.id,
++			max_tokens: 8,
++			stream: true,
++			messages: [{ role: "user", content: "hi" }],
++		}),
++	});
++	const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
++	let text = "";
++	while (!text.includes("hello")) text += (await reader.read()).value ?? "";
++	const rest = async () => {
++		for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) text += chunk.value;
++		return text;
++	};
++	return { gateway, sessions, finish: () => finish.resolve(), rest };
++}
++
++test.each([
++	["over HTTP", false],
++	["over the tunnel", true],
++])("a draining close refuses new connections and lets the answer in flight finish %s", async (_label, tunnel) => {
++	const { gateway, sessions, finish, rest } = await streamingGateway({ tunnel });
++	let closed = false;
++	const closing = gateway.handle.close(10_000).then(() => {
++		closed = true;
++	});
++	await Bun.sleep(100);
++	expect(closed).toBe(false);
++	await expect(fetch(`${gateway.url}/healthz`, { keepalive: false })).rejects.toThrow();
++
++	finish();
++	expect(await rest()).toContain("message_stop");
++	const before = performance.now();
++	await closing;
++	expect(performance.now() - before).toBeLessThan(2_000);
++	sessions.close();
++	gateway.storage.close();
++});
++
++test("a second close ends the drain at once", async () => {
++	const { gateway, finish, rest } = await streamingGateway();
++	const before = performance.now();
++	const draining = gateway.handle.close(10_000);
++	await Bun.sleep(100);
++	await gateway.handle.close();
++	await draining;
++	expect(performance.now() - before).toBeLessThan(2_000);
++	expect(await rest().catch(() => "cut")).not.toContain("message_stop");
++	finish();
++	gateway.storage.close();
++});
++
++test("a draining close ends an answer that outlasts the limit", async () => {
++	const { gateway, finish, rest } = await streamingGateway();
++	const before = performance.now();
++	await gateway.handle.close(200);
++	expect(performance.now() - before).toBeLessThan(2_000);
++	expect(await rest().catch(() => "cut")).not.toContain("message_stop");
++	finish();
++	gateway.storage.close();
++});
+diff --git a/packages/coding-agent/src/cli/auth-gateway-cli.ts b/packages/coding-agent/src/cli/auth-gateway-cli.ts
+index 9ecee4fd..52ba1f81 100644
+--- a/packages/coding-agent/src/cli/auth-gateway-cli.ts
++++ b/packages/coding-agent/src/cli/auth-gateway-cli.ts
+@@ -39,7 +39,7 @@ import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+ import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
+ import { type GeneratedProvider, getBundledModels, getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
+ import { modelKind } from "@oh-my-pi/pi-catalog/types";
+-import { getConfigRootDir, logger, VERSION } from "@oh-my-pi/pi-utils";
++import { getConfigRootDir, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
+ import chalk from "@oh-my-pi/pi-utils/chalk";
+ import { ModelRegistry } from "../config/model-registry";
+ import { cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-settings";
+@@ -207,6 +207,9 @@ export function gatewayRoutableProviders(storage: AuthStorage, settings: Setting
+ 	return providers;
+ }
+ 
++/** How long a stopping gateway lets answers in flight finish. A supervisor must wait longer before it kills. */
++const SHUTDOWN_DRAIN_MS = 30_000;
++
+ /**
+  * One catalog rebuild's served models, indexed by the ids clients send. Built by
+  * {@link indexModelsByRequestId}, read by {@link resolveGatewayModel} and `/v1/models`.
+@@ -480,18 +483,32 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+ 	}
+ 
+ 	const stopped = Promise.withResolvers<void>();
++	const settled = stopped.promise.catch(() => {});
++	// The process-wide signal handler exits after its cleanup pass; hold that open for the drain.
++	const cancelDrainHold = postmortem.register("auth-gateway-drain", () => settled, {
++		deadlineMs: SHUTDOWN_DRAIN_MS + 5_000,
++	});
++	void settled.then(cancelDrainHold);
+ 	let shutdownStarted = false;
+ 	const stop = async (signal: NodeJS.Signals): Promise<void> => {
+ 		if (shutdownStarted) return;
+ 		shutdownStarted = true;
+ 		process.stdout.write(`\nReceived ${signal}, shutting down...\n`);
++		// Asked again, stop waiting for the answers in flight.
++		const stopNow = (): void => void handle.close();
++		process.on("SIGINT", stopNow);
++		process.on("SIGTERM", stopNow);
++		void settled.then(() => {
++			process.off("SIGINT", stopNow);
++			process.off("SIGTERM", stopNow);
++		});
+ 		clearInterval(catalogRefresh);
+ 		clearInterval(credentialSync);
+ 		clearInterval(clientsReload);
+ 		resetSalvage?.stop();
+ 		let closeError: unknown;
+ 		try {
+-			await handle.close();
++			await handle.close(SHUTDOWN_DRAIN_MS);
+ 		} catch (error) {
+ 			closeError = error;
+ 		} finally {
