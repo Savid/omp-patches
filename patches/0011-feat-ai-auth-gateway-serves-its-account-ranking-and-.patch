@@ -171,7 +171,7 @@ index 00000000..0e2498ae
 +	spends: ResetPlanSpend[];
 +}
 diff --git a/packages/ai/src/auth-gateway/server.ts b/packages/ai/src/auth-gateway/server.ts
-index 7bb34b98..96ba6f74 100644
+index 0eac302c..0609c6f2 100644
 --- a/packages/ai/src/auth-gateway/server.ts
 +++ b/packages/ai/src/auth-gateway/server.ts
 @@ -11,6 +11,8 @@
@@ -191,7 +191,7 @@ index 7bb34b98..96ba6f74 100644
  import type { Api, AssistantMessage, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "../types";
  import type { ClientUsageIdentity } from "../usage";
  import { deterministicUuid } from "../utils/deterministic-id";
-@@ -903,6 +906,32 @@ async function handleUsage(opts: AuthGatewayRouteOptions, signal: AbortSignal):
+@@ -912,6 +915,32 @@ async function handleUsage(opts: AuthGatewayRouteOptions, signal: AbortSignal):
  	return json(200, { generatedAt: Date.now(), reports: trimmed });
  }
  
@@ -224,7 +224,7 @@ index 7bb34b98..96ba6f74 100644
  /**
   * Per-credential health probe surfaced on `GET /v1/credentials/check`. Tells
   * the caller exactly which row in their broker is producing 401s — the
-@@ -987,6 +1016,8 @@ const VIDEO_JOB_PATH = /^\/v1\/videos\/([^/]+)(\/content)?$/;
+@@ -996,6 +1025,8 @@ const VIDEO_JOB_PATH = /^\/v1\/videos\/([^/]+)(\/content)?$/;
  const LOGGABLE_PATHS: Record<string, true> = {
  	"/v1/tunnel": true,
  	"/v1/usage": true,
@@ -233,7 +233,7 @@ index 7bb34b98..96ba6f74 100644
  	"/v1/usage/requests": true,
  	"/v1/credentials/check": true,
  	"/v1/pi/stream": true,
-@@ -1083,6 +1114,21 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
+@@ -1092,6 +1123,21 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
  				return await handleUsage(opts, req.signal);
  			}
  
