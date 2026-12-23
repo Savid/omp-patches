@@ -95,10 +95,10 @@ index ea53615a..7c64a270 100644
  }
  
 diff --git a/packages/ai/src/providers/anthropic.ts b/packages/ai/src/providers/anthropic.ts
-index af8ef53b..67a4a463 100644
+index e3af18a8..494682aa 100644
 --- a/packages/ai/src/providers/anthropic.ts
 +++ b/packages/ai/src/providers/anthropic.ts
-@@ -897,6 +897,8 @@ function setAnthropicUsageCounts(usage: Usage, source: AnthropicWireUsage): void
+@@ -919,6 +919,8 @@ function setAnthropicUsageCounts(usage: Usage, source: AnthropicWireUsage): void
  	usage.output = source.output_tokens || 0;
  	usage.cacheRead = source.cache_read_input_tokens || 0;
  	usage.cacheWrite = source.cache_creation_input_tokens || 0;
@@ -107,7 +107,7 @@ index af8ef53b..67a4a463 100644
  }
  
  function sumUsageTokens(usage: Usage): void {
-@@ -2657,6 +2659,7 @@ const streamAnthropicOnce = (
+@@ -2716,6 +2718,7 @@ const streamAnthropicOnce = (
  								}
  								if (deltaUsage.cache_creation_input_tokens != null) {
  									output.usage.cacheWrite = deltaUsage.cache_creation_input_tokens;
@@ -394,7 +394,7 @@ index 2fc9f691..1a54b124 100644
  }
  
 diff --git a/packages/ai/src/providers/openai-shared.ts b/packages/ai/src/providers/openai-shared.ts
-index c753c1dd..276a2b1b 100644
+index 7a465951..75d5815e 100644
 --- a/packages/ai/src/providers/openai-shared.ts
 +++ b/packages/ai/src/providers/openai-shared.ts
 @@ -528,7 +528,8 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
@@ -719,10 +719,10 @@ index 00000000..ab978a4f
 +	});
 +});
 diff --git a/packages/catalog/src/types.ts b/packages/catalog/src/types.ts
-index d97e84bb..13dfb5d1 100644
+index 59c1eed5..07e1e004 100644
 --- a/packages/catalog/src/types.ts
 +++ b/packages/catalog/src/types.ts
-@@ -317,6 +317,21 @@ export interface Usage {
+@@ -319,6 +319,21 @@ export interface Usage {
  	 * producing or billing anything.
  	 */
  	tokensMissing?: boolean;
@@ -924,4 +924,4 @@ index fe1d16cc..dea7bbed 100644
  			cttl: take(&mut extra, "cttl"),
  			server: take(&mut extra, "server"),
 
-base-commit: 70577af35713198c959a130d1bc7b650e6d0d3ad
+base-commit: 3d15822d37f008300c4512b7f279aa3894829b45
