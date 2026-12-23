@@ -12,20 +12,25 @@ endpoints that rate-limit by IP.
 What is read:
 - Saved resets, plan and fast mode are read about hourly. Resets are read
   again when the account reaches or leaves a limit, spends one, comes off a
-  cooldown or has one expire, and every 15 minutes in a reset's last two
-  hours, so one that becomes usable late is not missed. A failed read waits 15
-  minutes. A redeem still checks the live offer first.
+  cooldown or has one expire. In a reset's last two hours they are read every
+  15 minutes, or every poll until it is usable, so one that becomes usable late
+  is not missed. A failed read waits 15 minutes. A redeem still checks the live
+  offer first.
 - An account whose windows have not moved since its last poll is polled about
   every 15 minutes, or just after its next window reset. One in use keeps the
-  five-minute interval. The gateway's fill-first salvage accepts a report that
-  old: a window only fills until it resets.
+  five-minute interval, and so does one with a reset about to expire. The
+  gateway's fill-first salvage accepts a report that old: a window only fills
+  until it resets.
+- The broker never sees the usage in response headers, so it can take a busy
+  account for an idle one. A gateway now keeps those numbers, limit by limit,
+  until the broker's report is newer, instead of for 15 seconds.
 
 When it is read:
 - A background poll refreshes two accounts of a provider at a time, starting
   them at least half a second apart; the slower timers are jittered, so
   accounts drift apart.
-- A 429 on any of these reads holds every account of the provider, and queued
-  ones do not ask. The account probed longest ago goes first, so one that
+- A 429 on a usage or reset read holds every account of the provider, and
+  queued ones do not ask. A reset read's hold lasts at most five minutes. The account probed longest ago goes first, so one that
   keeps being refused cannot starve the rest.
 
 Account selection reads the last known usage and never waits for the queue.
@@ -33,13 +38,134 @@ Account selection reads the last known usage and never waits for the queue.
 Upstream-Status: Pending
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
+ packages/ai/src/auth-broker/remote-store.ts   |  58 ++++-
  packages/ai/src/auth/usage-cache.ts           |   8 +-
  packages/ai/src/auth/usage.ts                 |  77 +++++--
- packages/ai/src/usage/claude.ts               | 168 ++++++++++++--
+ packages/ai/src/usage/claude.ts               | 188 +++++++++++++--
  .../ai/test/auth-storage-usage-cache.test.ts  | 215 +++++++++++++++++-
- .../src/session/claude-auto-reset.ts          |   7 +-
- 5 files changed, 433 insertions(+), 42 deletions(-)
+ packages/ai/test/remote-auth-store.test.ts    |  35 +++
+ .../src/session/claude-auto-reset.ts          |   8 +-
+ .../test/claude-auto-reset.test.ts            |   9 +
+ 8 files changed, 545 insertions(+), 53 deletions(-)
 
+diff --git a/packages/ai/src/auth-broker/remote-store.ts b/packages/ai/src/auth-broker/remote-store.ts
+index f51da474..bb4c1a1f 100644
+--- a/packages/ai/src/auth-broker/remote-store.ts
++++ b/packages/ai/src/auth-broker/remote-store.ts
+@@ -122,6 +122,12 @@ function isCredentialInAccountPool(
+  * one broker call instead of N.
+  */
+ const USAGE_CACHE_TTL_MS = 15_000;
++/**
++ * How long usage read from response headers outlives the broker's older report.
++ * The broker never sees those headers, and polls an account it believes idle
++ * only every 15 to 20 minutes.
++ */
++const USAGE_OVERLAY_TTL_MS = 30 * 60_000;
+ const CREDENTIAL_BLOCK_RECONCILE_DELAY_MS = 5 * 60_000;
+ const WAIT_THRESHOLD_MS = 1_000;
+ const MAX_WAIT_MS = 5_000;
+@@ -282,6 +288,27 @@ function mergeUsageReports(base: UsageReport, overlay: UsageReport): UsageReport
+ 	};
+ }
+ 
++/** Usage one account's response headers reported, and when each limit was last seen. */
++interface UsageOverlay {
++	report: UsageReport;
++	seenAt: Map<string, number>;
++}
++
++/**
++ * The part of `overlay` newer than the broker's `base` report: limits seen
++ * since it, whose window has not ended.
++ */
++function newerOverlay(base: UsageReport, overlay: UsageOverlay, nowMs: number): UsageReport | undefined {
++	const limits = overlay.report.limits.filter(limit => {
++		const seenAt = overlay.seenAt.get(limit.id) ?? 0;
++		if (nowMs - seenAt < USAGE_CACHE_TTL_MS) return true;
++		return seenAt > base.fetchedAt && (limit.window?.resetsAt ?? Number.POSITIVE_INFINITY) > nowMs;
++	});
++	if (limits.length === 0) return undefined;
++	const fetchedAt = Math.max(...limits.map(limit => overlay.seenAt.get(limit.id) ?? 0));
++	return { ...overlay.report, limits, fetchedAt };
++}
++
+ export interface RemoteAuthCredentialStoreOptions {
+ 	client: AuthBrokerClient;
+ 	/**
+@@ -343,7 +370,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
+ 	#credentialRevision = 0;
+ 	/** Revision last reported as "seen" by {@link pollExternalChanges}; seeded from the initial snapshot. */
+ 	#acknowledgedRevision = 0;
+-	#usageOverlays: Map<string, UsageReport> = new Map();
++	#usageOverlays: Map<string, UsageOverlay> = new Map();
+ 	#backgroundAbort = new AbortController();
+ 	readonly #backgroundIdleMs: number;
+ 	/** Last foreground store use; background sync parks `#backgroundIdleMs` after this. */
+@@ -1506,8 +1533,10 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
+ 		const visibleReports = reports ? this.#filterUsageReports(reports) : null;
+ 		const matched = visibleReports ? matchUsageReport(visibleReports, provider, credential) : null;
+ 		const overlay = this.#getActiveUsageOverlay(provider, credential);
+-		if (matched && overlay) return mergeUsageReports(matched, overlay);
+-		return overlay ?? matched;
++		const now = Date.now();
++		if (!matched) return overlay && now - overlay.report.fetchedAt < USAGE_CACHE_TTL_MS ? overlay.report : null;
++		const newer = overlay && newerOverlay(matched, overlay, now);
++		return newer ? mergeUsageReports(matched, newer) : matched;
+ 	}
+ 
+ 	/**
+@@ -1554,16 +1583,21 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
+ 		const key = usageOverlayKey(provider, credential);
+ 		if (!key) return false;
+ 		const activeOverlay = this.#getActiveUsageOverlay(provider, credential);
+-		this.#usageOverlays.set(key, activeOverlay ? mergeUsageReports(activeOverlay, report) : report);
++		const seenAt = new Map(activeOverlay?.seenAt);
++		for (const limit of report.limits) seenAt.set(limit.id, report.fetchedAt);
++		this.#usageOverlays.set(key, {
++			report: activeOverlay ? mergeUsageReports(activeOverlay.report, report) : report,
++			seenAt,
++		});
+ 		return true;
+ 	}
+ 
+-	#getActiveUsageOverlay(provider: Provider, credential: OAuthCredential): UsageReport | undefined {
++	#getActiveUsageOverlay(provider: Provider, credential: OAuthCredential): UsageOverlay | undefined {
+ 		const key = usageOverlayKey(provider, credential);
+ 		if (!key) return undefined;
+ 		const overlay = this.#usageOverlays.get(key);
+ 		if (!overlay) return undefined;
+-		if (Date.now() - overlay.fetchedAt >= USAGE_CACHE_TTL_MS) {
++		if (Date.now() - overlay.report.fetchedAt >= USAGE_OVERLAY_TTL_MS) {
+ 			this.#usageOverlays.delete(key);
+ 			return undefined;
+ 		}
+@@ -1571,18 +1605,20 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
+ 	}
+ 
+ 	#applyUsageOverlays(reports: UsageReport[]): UsageReport[] {
++		const now = Date.now();
+ 		const overlays = [...this.#usageOverlays.values()].filter(
+-			overlay => Date.now() - overlay.fetchedAt < USAGE_CACHE_TTL_MS,
++			overlay => now - overlay.report.fetchedAt < USAGE_OVERLAY_TTL_MS,
+ 		);
+ 		if (overlays.length === 0) return reports;
+ 		const merged = [...reports];
+ 		for (const overlay of overlays) {
+-			const matchIndex = findMatchingReportIndex(merged, overlay);
++			const matchIndex = findMatchingReportIndex(merged, overlay.report);
+ 			if (matchIndex === -1) {
+-				merged.push(overlay);
+-			} else {
+-				merged[matchIndex] = mergeUsageReports(merged[matchIndex]!, overlay);
++				if (now - overlay.report.fetchedAt < USAGE_CACHE_TTL_MS) merged.push(overlay.report);
++				continue;
+ 			}
++			const newer = newerOverlay(merged[matchIndex]!, overlay, now);
++			if (newer) merged[matchIndex] = mergeUsageReports(merged[matchIndex]!, newer);
+ 		}
+ 		return merged;
+ 	}
 diff --git a/packages/ai/src/auth/usage-cache.ts b/packages/ai/src/auth/usage-cache.ts
 index 5e4daef3..1962458c 100644
 --- a/packages/ai/src/auth/usage-cache.ts
@@ -186,10 +312,10 @@ index 0029ef45..be523db6 100644
  
  	/**
 diff --git a/packages/ai/src/usage/claude.ts b/packages/ai/src/usage/claude.ts
-index b931d3c4..0187c667 100644
+index b931d3c4..5fac0c15 100644
 --- a/packages/ai/src/usage/claude.ts
 +++ b/packages/ai/src/usage/claude.ts
-@@ -47,6 +47,93 @@ const EXTRA_USAGE_LIMIT_ID = "anthropic:extra";
+@@ -47,6 +47,107 @@ const EXTRA_USAGE_LIMIT_ID = "anthropic:extra";
   * the account's quota rather than an overage wallet.
   */
  const SPEND_ONLY_KEY = "spendOnly";
@@ -204,6 +330,8 @@ index b931d3c4..0187c667 100644
 +/** Near a saved reset's expiry its state is read this often: a late change would otherwise be missed. */
 +const EXPIRING_READ_MS = 15 * 60_000;
 +const EXPIRING_WITHIN_MS = 2 * HOUR_MS;
++/** Longest a refused reset read holds the account's usage polls, whatever the answer asks for: resets are lost by not looking. */
++const RESETS_HOLD_MS = 5 * 60_000;
 +/** How long an account whose usage did not change goes without a poll. */
 +const IDLE_POLL_MS = 15 * 60_000;
 +/** A window's reset is polled for this soon after it. */
@@ -255,20 +383,32 @@ index b931d3c4..0187c667 100644
 +	return !previous?.resetCredits?.credits?.some(credit => {
 +		const expiresAt = credit.expiresAt ? Date.parse(credit.expiresAt) : Number.NaN;
 +		if (!(expiresAt > readAt) || credit.remainingCount === 0) return false;
-+		return expiresAt <= nowMs || (expiresAt - nowMs < EXPIRING_WITHIN_MS && nowMs - readAt >= EXPIRING_READ_MS);
++		if (expiresAt <= nowMs) return true;
++		if (expiresAt - nowMs >= EXPIRING_WITHIN_MS) return false;
++		// One that is not usable yet may be at any poll; a failed read still waits its turn.
++		return nowMs - readAt >= EXPIRING_READ_MS || (credit.usable === false && read.failed !== true);
 +	});
 +}
 +
 +/**
 + * How long an idle account goes without a poll: its windows read the same as at
 + * the last one and no response headers have moved them since. Never past the
-+ * next window reset, which changes them. Undefined for an account in use.
++ * next window reset or the end of a reset cooldown. Undefined for an account in
++ * use, or with a saved reset about to expire.
 + */
 +function idlePollAfterMs(report: UsageReport, previous: UsageReport | undefined, nowMs: number): number | undefined {
 +	if (!previous || previous.metadata?.headersUpdatedAt !== undefined || report.limits.length === 0) return undefined;
 +	if (report.limits.length !== previous.limits.length) return undefined;
++	const resets = report.resetCredits;
++	const expiring = resets?.credits?.some(credit => {
++		const untilExpiry = Date.parse(credit.expiresAt ?? "") - nowMs;
++		return credit.remainingCount !== 0 && untilExpiry > 0 && untilExpiry < EXPIRING_WITHIN_MS + IDLE_POLL_MS;
++	});
++	if (expiring) return undefined;
 +	const before = new Map(previous.limits.map(limit => [limit.id, limit]));
 +	let pollAfterMs = jittered(IDLE_POLL_MS);
++	const cooldownMs = Date.parse(resets?.cooldownUntil ?? "") - nowMs;
++	if (cooldownMs > 0) pollAfterMs = Math.min(pollAfterMs, cooldownMs + jittered(AFTER_RESET_POLL_MS));
 +	for (const limit of report.limits) {
 +		const last = before.get(limit.id);
 +		if (!last || resolveUsedFraction(last) !== resolveUsedFraction(limit)) return undefined;
@@ -283,7 +423,7 @@ index b931d3c4..0187c667 100644
  
  /**
   * Shared gates the payload positively declares inactive: the bucket field is
-@@ -786,17 +873,23 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
+@@ -786,17 +887,25 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
  	}
  	if (!payload || baseUrl === undefined) return null;
  	const report = parseClaudeUsagePayload(payload, credential, `${baseUrl}/usage`);
@@ -311,12 +451,14 @@ index b931d3c4..0187c667 100644
 +					fetch: ctx.fetch,
 +					signal: params.signal,
 +					onRateLimited: delayMs =>
-+						ctx.onRateLimit?.(delayMs === undefined ? null : String(Math.ceil(delayMs / 1000))),
++						ctx.onRateLimit?.(
++							delayMs === undefined ? null : String(Math.ceil(Math.min(delayMs, RESETS_HOLD_MS) / 1000)),
++						),
 +				}));
  	const hasResetInventory =
  		resetCreditList !== null &&
  		(resetCreditList.availableCount > 0 ||
-@@ -812,13 +905,23 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
+@@ -812,13 +921,27 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
  	};
  	let accountId = result.metadata?.accountId ?? credential.accountId;
  	let email = result.metadata?.email ?? credential.email;
@@ -341,11 +483,15 @@ index b931d3c4..0187c667 100644
 +				fetchProfile(baseUrl, headers, ctx, params.signal),
 +				fetchFastModeEnabled(baseUrl, accessToken, ctx, params.signal),
 +			]);
-+	const accountReadHolds = reuseAccount ? accountReadUntil : profile ? now + jittered(SLOW_READ_MS) : undefined;
++	const accountReadHolds = reuseAccount
++		? accountReadUntil
++		: profile
++			? now + jittered(fastModeEnabled === undefined ? FAILED_READ_MS : SLOW_READ_MS)
++			: undefined;
  	const plan = claudeProfilePlan(profile) ?? usageSubscriptionPlan(ctx.previousReport);
  	const rateLimitTier =
  		isRecord(profile) && isRecord(profile.organization) ? profile.organization.rate_limit_tier : undefined;
-@@ -835,12 +938,34 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
+@@ -835,12 +958,34 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
  	if (resetCreditList) {
  		const { orgId, baseUrl: _baseUrl, report: _report, ...resetCredits } = resetCreditList;
  		result.resetCredits = resetCredits;
@@ -386,7 +532,7 @@ index b931d3c4..0187c667 100644
  	}
  	result.metadata = {
  		...result.metadata,
-@@ -850,7 +975,10 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
+@@ -850,7 +995,10 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
  		...(plan ? { subscriptionPlan: plan } : {}),
  		...(typeof fastMode === "boolean" ? { [FAST_MODE_KEY]: fastMode } : {}),
  		...(typeof spendOnly === "boolean" ? { [SPEND_ONLY_KEY]: spendOnly } : {}),
@@ -398,7 +544,7 @@ index b931d3c4..0187c667 100644
  }
  
 diff --git a/packages/ai/test/auth-storage-usage-cache.test.ts b/packages/ai/test/auth-storage-usage-cache.test.ts
-index f1c98969..487bc8c9 100644
+index f1c98969..55f479b4 100644
 --- a/packages/ai/test/auth-storage-usage-cache.test.ts
 +++ b/packages/ai/test/auth-storage-usage-cache.test.ts
 @@ -117,6 +117,7 @@ function apiKeyRow(id: number, provider: string, key: string): StoredAuthCredent
@@ -573,7 +719,7 @@ index f1c98969..487bc8c9 100644
 +		};
 +		expect((await poll(0))?.usable).toBe(false);
 +		expect((await poll(5))?.usable).toBe(false);
-+		expect((await poll(10))?.usable).toBe(true);
++		expect((await poll(6))?.usable).toBe(true);
 +
 +		// Usage falling inside its window means a reset was spent, here or on claude.ai.
 +		spent = true;
@@ -642,8 +788,54 @@ index f1c98969..487bc8c9 100644
  	it("waits a minute before re-polling Claude usage after a 429", async () => {
  		let now = 1_800_000_000_000;
  		vi.spyOn(Date, "now").mockImplementation(() => now);
+diff --git a/packages/ai/test/remote-auth-store.test.ts b/packages/ai/test/remote-auth-store.test.ts
+index 6165f38f..7b292912 100644
+--- a/packages/ai/test/remote-auth-store.test.ts
++++ b/packages/ai/test/remote-auth-store.test.ts
+@@ -753,6 +753,41 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
+ 		expect(fetchUsage).toHaveBeenCalledTimes(1);
+ 	});
+ 
++	test("header usage outlives an older broker report, limit by limit, until the broker reads again", async () => {
++		const start = Date.now();
++		let now = start;
++		const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
++		try {
++			const identity = { accountId: "account-a", email: "a@example.com" };
++			const later = { window: { resetsAt: start + 86_400_000 } };
++			const limits = (used: number) => [
++				limit("anthropic:5h", used, later),
++				limit("anthropic:7d:fable", used, later),
++			];
++			const reports = [report("anthropic", identity, limits(10))];
++			const { store } = offlineStore({ reports });
++			const cred = oauth({ access: "ax", ...identity });
++			const used = async () => {
++				const read = (await store.getUsageReport("anthropic", cred))!;
++				return ["anthropic:5h", "anthropic:7d:fable"].map(id => requireLimit(read, id).amount.used);
++			};
++			now = start + 60_000;
++			store.ingestUsageReport("anthropic", cred, report("anthropic", identity, limits(50)));
++			// Far past the 15s the broker's own answer is cached for: the account it calls idle is not.
++			now = start + 10 * 60_000;
++			expect(await used()).toEqual([50, 50]);
++
++			// The broker reads it; a later header moves only the limit it names.
++			reports[0] = report("anthropic", identity, limits(60));
++			now += 60_000;
++			store.ingestUsageReport("anthropic", cred, report("anthropic", identity, [limit("anthropic:5h", 70, later)]));
++			now += 60_000;
++			expect(await used()).toEqual([70, 60]);
++		} finally {
++			clock.mockRestore();
++		}
++	});
++
+ 	test("fetchUsageReports keeps a broker failure null even when a client overlay exists", async () => {
+ 		const { store, fetchUsage } = offlineStore();
+ 		fetchUsage.mockRejectedValue(new Error("broker offline"));
 diff --git a/packages/coding-agent/src/session/claude-auto-reset.ts b/packages/coding-agent/src/session/claude-auto-reset.ts
-index 06786b70..44805218 100644
+index 06786b70..f2e90db0 100644
 --- a/packages/coding-agent/src/session/claude-auto-reset.ts
 +++ b/packages/coding-agent/src/session/claude-auto-reset.ts
 @@ -30,6 +30,8 @@ const FIVE_HOUR_LIMIT_ID = "anthropic:5h";
@@ -655,7 +847,7 @@ index 06786b70..44805218 100644
  const MAX_PLAUSIBLE_FIVE_HOUR_MS = 6 * 3_600_000;
  const MAX_PLAUSIBLE_WEEKLY_MS = 8 * 24 * 3_600_000;
  
-@@ -444,7 +446,10 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
+@@ -444,7 +446,11 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
  			skip("no-report");
  			continue;
  		}
@@ -663,7 +855,28 @@ index 06786b70..44805218 100644
 +		// An idle account is polled every 15 minutes or so. Its window only fills until
 +		// it resets, and the redeem checks the live offer, so a sweep may act on that.
 +		const freshnessMs = input.settings.salvageFill ? SWEEP_REPORT_FRESHNESS_MS : REPORT_FRESHNESS_MS;
-+		if (input.nowMs - report.fetchedAt > freshnessMs) {
++		// In a reset's last minutes the salvage no longer waits for a fresher one.
++		if (!(imminent && input.settings.salvageFill) && input.nowMs - report.fetchedAt > freshnessMs) {
  			skip("stale-report");
  			continue;
  		}
+diff --git a/packages/coding-agent/test/claude-auto-reset.test.ts b/packages/coding-agent/test/claude-auto-reset.test.ts
+index 2232d433..5698266c 100644
+--- a/packages/coding-agent/test/claude-auto-reset.test.ts
++++ b/packages/coding-agent/test/claude-auto-reset.test.ts
+@@ -711,6 +711,15 @@ describe("planClaudeResetRedemptions: fill-first salvage", () => {
+ 		);
+ 	});
+ 
++	it("spends in the last minutes on usage too old to act on before them", () => {
++		const old = report({ fiveHourUsed: 0, weeklyUsed: 0.1, sonnetUsed: 0 });
++		old.fetchedAt -= HOUR;
++		const tooOld = fillSweep(0, 40 * HOUR, { reports: [old] });
++		expect(tooOld.actions).toEqual([]);
++		expect(tooOld.skipped).toMatchObject([{ reason: "stale-report" }]);
++		expect(fillSweep(0, URGENT_MS, { reports: [old] }).actions).toHaveLength(1);
++	});
++
+ 	it("spends for a full week whose extra usage budget is spent too", () => {
+ 		const full = report({ fiveHourUsed: 0, weeklyUsed: 1, sonnetUsed: 0 });
+ 		full.limits.push({

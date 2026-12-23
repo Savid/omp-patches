@@ -56,15 +56,100 @@ the default also left $4.6k of demand unserved.
 Upstream-Status: Pending
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
+ packages/ai/src/auth/resets.ts                |  11 +-
+ packages/ai/src/auth/types.ts                 |   2 +
+ .../ai/test/auth-storage-claude-reset.test.ts |  16 +
  .../coding-agent/src/cli/auth-gateway-cli.ts  |  15 +-
  .../src/session/claude-auto-reset.ts          |  68 +++-
- .../coding-agent/src/session/reset-salvage.ts | 328 ++++++++++++++++++
+ .../coding-agent/src/session/reset-salvage.ts | 349 ++++++++++++++++++
  .../test/claude-auto-reset.test.ts            | 111 ++++++
- .../coding-agent/test/reset-salvage.test.ts   | 282 +++++++++++++++
- 5 files changed, 798 insertions(+), 6 deletions(-)
+ .../coding-agent/test/reset-salvage.test.ts   | 282 ++++++++++++++
+ 8 files changed, 846 insertions(+), 8 deletions(-)
  create mode 100644 packages/coding-agent/src/session/reset-salvage.ts
  create mode 100644 packages/coding-agent/test/reset-salvage.test.ts
 
+diff --git a/packages/ai/src/auth/resets.ts b/packages/ai/src/auth/resets.ts
+index 1e3fb025..335d3369 100644
+--- a/packages/ai/src/auth/resets.ts
++++ b/packages/ai/src/auth/resets.ts
+@@ -1,6 +1,6 @@
+ import { logger } from "@oh-my-pi/pi-utils";
+ import { USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
+-import { groupResetCreditsByClears, type UsageReport } from "../usage";
++import { groupResetCreditsByClears, resolveUsedFraction, type UsageReport } from "../usage";
+ import { claudeResetClearedBlockScopes, consumeClaudeResetCredit, listClaudeResetCredits } from "../usage/claude-reset";
+ import { consumeCodexResetCredit, listCodexResetCredits, pickSoonestExpiringCredit } from "../usage/openai-codex-reset";
+ import { consumeStencilResetCredit, listStencilResetCredits } from "../usage/stencil-reset";
+@@ -184,6 +184,7 @@ export class ResetCredits implements ResetsApi {
+ 			creditId,
+ 			baseUrl,
+ 			signal: options.signal,
++			minUsed: options.minUsed,
+ 		}).finally(() => this.#resetInFlight.delete(accountKey));
+ 		this.#resetInFlight.set(accountKey, { creditId, promise });
+ 		return promise;
+@@ -206,7 +207,7 @@ export class ResetCredits implements ResetsApi {
+ 		provider: string,
+ 		access: OAuthAccess,
+ 		accountKey: string,
+-		options: { creditId?: string; baseUrl?: string; signal?: AbortSignal },
++		options: Pick<RedeemResetCreditOptions, "signal" | "minUsed"> & { creditId?: string; baseUrl?: string },
+ 	): Promise<ResetCreditRedeemOutcome> {
+ 		const identity = {
+ 			provider,
+@@ -245,6 +246,12 @@ export class ResetCredits implements ResetsApi {
+ 				return { ...identity, ok: false, code: "credit_choice_required" };
+ 			}
+ 			creditId = selected.id;
++			const { minUsed } = options;
++			const live = minUsed && list.report?.limits.find(limit => limit.id === minUsed.limitId);
++			const liveUsed = live && resolveUsedFraction(live);
++			if (minUsed && liveUsed !== undefined && liveUsed < minUsed.usedFraction) {
++				return { ...identity, ok: false, code: "window_changed", creditId };
++			}
+ 			let pending = this.#pendingClaudeResets.get(accountKey);
+ 			const pendingCreditId = pending?.creditId;
+ 			// The ambiguous claim's credit left the live offer: it was consumed or
+diff --git a/packages/ai/src/auth/types.ts b/packages/ai/src/auth/types.ts
+index 29a32b84..78ce91d3 100644
+--- a/packages/ai/src/auth/types.ts
++++ b/packages/ai/src/auth/types.ts
+@@ -885,6 +885,8 @@ export type ListResetCreditsOptions = {
+ /** Select a saved reset credit and optional provider endpoint. */
+ export type RedeemResetCreditOptions = {
+ 	target: ResetCreditTarget;
++	/** Claude: refuse with `window_changed` when the live offer shows this limit less used than it says. */
++	minUsed?: { limitId: string; usedFraction: number };
+ 	baseUrlResolver?: (provider: string) => string | undefined;
+ 	signal?: AbortSignal;
+ };
+diff --git a/packages/ai/test/auth-storage-claude-reset.test.ts b/packages/ai/test/auth-storage-claude-reset.test.ts
+index b5e5246b..27edf720 100644
+--- a/packages/ai/test/auth-storage-claude-reset.test.ts
++++ b/packages/ai/test/auth-storage-claude-reset.test.ts
+@@ -261,6 +261,22 @@ describe("Claude saved reset account safety", () => {
+ 		expect(reports?.some(report => report.metadata?.orgId === "org-b")).toBe(true);
+ 	});
+ 
++	it("does not spend a reset planned for a window that has emptied since", async () => {
++		const f = await fixture({ weeklyUsed: 2 });
++		const account = f.storage.oauth.accounts("anthropic").at(-1)!;
++		const redeem = (usedFraction: number) =>
++			f.storage.resets.redeem({
++				target: { provider: "anthropic", credentialId: account.credentialId, creditId: "saved-reset" },
++				baseUrlResolver: f.baseUrlResolver,
++				minUsed: { limitId: "anthropic:7d", usedFraction },
++			});
++		expect((await redeem(0.88)).code).toBe("window_changed");
++		expect(f.posts).toEqual([]);
++		f.state.weeklyUsed = 90;
++		expect((await redeem(0.88)).ok).toBe(true);
++		expect(f.posts).toHaveLength(1);
++	});
++
+ 	it("does not spend a new offer under an old confirmation", async () => {
+ 		const f = await fixture();
+ 		f.state.nextGrant = "new-offer";
 diff --git a/packages/coding-agent/src/cli/auth-gateway-cli.ts b/packages/coding-agent/src/cli/auth-gateway-cli.ts
 index 31c3df0b..8fe4ab91 100644
 --- a/packages/coding-agent/src/cli/auth-gateway-cli.ts
@@ -266,10 +351,10 @@ index 6f32be56..06786b70 100644
  			skip("window-disabled");
 diff --git a/packages/coding-agent/src/session/reset-salvage.ts b/packages/coding-agent/src/session/reset-salvage.ts
 new file mode 100644
-index 00000000..14cb0912
+index 00000000..8f611b6e
 --- /dev/null
 +++ b/packages/coding-agent/src/session/reset-salvage.ts
-@@ -0,0 +1,328 @@
+@@ -0,0 +1,349 @@
 +/**
 + * Saved-reset salvage for a long-lived broker client such as
 + * `omp auth-gateway serve`, which has no session to run it.
@@ -309,6 +394,7 @@ index 00000000..14cb0912
 +	type CodexAutoRedeemCoordinator,
 +	type CodexResetAction,
 +	createCodexAutoRedeemCoordinator,
++	IMMINENT_RESET_EXPIRY_MS,
 +	isTerminalRedeemOutcome,
 +	overlayLiveResetCredits,
 +	planCodexResetRedemptions,
@@ -324,6 +410,21 @@ index 00000000..14cb0912
 +type SalvageAction = CodexResetAction | ClaudeResetAction;
 +
 +const PROVIDERS: readonly SalvageProvider[] = ["openai-codex", "anthropic"];
++
++/** How far below the planned usage a window may read when its reset is spent. */
++const LIVE_USED_SLACK = 0.1;
++
++/**
++ * The usage a Claude window must still show when its reset is spent: the plan
++ * used a report that can be minutes old, and the window may have emptied since.
++ * None in the reset's last minutes, when it is spent or lost.
++ */
++function liveMinimum(action: SalvageAction): { limitId: string; usedFraction: number } | undefined {
++	if (!("salvageWindow" in action) || !action.salvageWindow || action.salvageUsedFraction === undefined)
++		return undefined;
++	if ((action.expiresInMs ?? 0) <= IMMINENT_RESET_EXPIRY_MS) return undefined;
++	return { limitId: action.salvageWindow, usedFraction: action.salvageUsedFraction - LIVE_USED_SLACK };
++}
 +
 +/** How often a sweep runs. The planners' salvage horizon is hours, so minutes are plenty. */
 +export const RESET_SALVAGE_INTERVAL_MS = 5 * 60_000;
@@ -470,7 +571,12 @@ index 00000000..14cb0912
 +			coordinator.attemptedKeys.add(action.attemptKey);
 +			coordinator.lastAttemptAtByAccount.set(action.accountKey, Date.now());
 +			const redeem = () =>
-+				storage.resets.redeem({ target: action.target, baseUrlResolver, signal: AbortSignal.timeout(15_000) });
++				storage.resets.redeem({
++					target: action.target,
++					baseUrlResolver,
++					signal: AbortSignal.timeout(15_000),
++					minUsed: liveMinimum(action),
++				});
 +			// Logged like a session's spends: by credential id, never the account's email.
 +			const attempt = {
 +				trigger: "sweep" as const,
