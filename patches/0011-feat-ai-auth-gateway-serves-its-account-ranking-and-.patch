@@ -1,0 +1,1387 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Davis <1709934+Savid@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:57:56 +1000
+Subject: [PATCH] feat(ai): auth gateway serves its account ranking and
+ saved-reset plan
+
+Nothing outside the selector could say which account a new conversation
+would go to, or why: a dashboard had to copy the comparator and its
+thresholds, and drifted from it whenever a reserve, priority, plan or
+saved-reset rule changed.
+
+`GET /v1/usage/ranking[?modelId=]` serves, for every provider with OAuth
+accounts, the order a new conversation picks them in, from the same
+policy, usage and ranking code `resolveOAuth` runs when no session pin
+holds. Each place names its credential id, block, reserve, configured
+priority, spent allowance, boost, hot short window, measured usage and
+drain, the saved-reset deadline of the long window, and the comparator
+step that put it behind the account before it (`behindBecause`: `reserve`,
+`hot`, `account-priority`, `secondary-drain`, ... or `order` when every
+step ties). The comparator now reports its deciding step, so the reason is
+the comparator's own, not a copy. It reads cached usage, never refreshes a
+token, and like `/v1/usage` refuses scoped clients.
+
+`AuthStorage.oauth.ranking(provider, options)` serves the same, and the
+worker-thread auth protocol forwards it.
+
+A gateway that spends saved resets before they expire (session/
+reset-salvage.ts) decided when to spend each one, and only its log said why
+one was waiting. A dashboard had to guess whether a full account would reset
+by itself first, or when its saved reset would go.
+
+`GET /v1/usage/reset-plan` serves what the last sweep decided for each Claude
+account with a full reset to spend:
+- its state: `filling`, `next-window`, `due` or `held`, with the planner's own
+  reason;
+- the window the reset refills, how full it was and when it resets;
+- when the account picker aims to have it full, how full it is spent at, when
+  it is spent regardless, and when it is lost. A reset left for the next window
+  describes that window;
+- every attempt since the gateway started, Codex included.
+
+The plan restates the planner's decision and makes no upstream request. A
+window without `yes` consent is `held` from the start, since the sweep will
+never spend on it, and one too empty to spend on yet still reads `filling`. It
+names accounts by credential id only. The gateway token reads it; scoped
+clients get 403, and a gateway that spends no resets answers 404.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ packages/ai/src/auth-gateway/dispatch.ts      |   3 +
+ packages/ai/src/auth-gateway/index.ts         |   1 +
+ packages/ai/src/auth-gateway/reset-plan.ts    |  61 +++++
+ packages/ai/src/auth-gateway/server.ts        |  46 ++++
+ packages/ai/src/auth/oauth.ts                 |   6 +
+ packages/ai/src/auth/rank.ts                  |  95 ++++++--
+ packages/ai/src/auth/select.ts                | 160 +++++++++++--
+ packages/ai/src/auth/types.ts                 |  58 +++++
+ packages/ai/test/auth-oauth-ranking.test.ts   | 215 ++++++++++++++++++
+ .../coding-agent/src/cli/auth-gateway-cli.ts  |   8 +-
+ .../coding-agent/src/session/reset-plan.ts    |  93 ++++++++
+ .../coding-agent/src/session/reset-salvage.ts |  56 ++++-
+ .../src/thread/services/auth-protocol.ts      |   2 +
+ .../src/thread/services/auth-remote.ts        |   1 +
+ .../coding-agent/src/thread/services/auth.ts  |   1 +
+ .../coding-agent/test/reset-salvage.test.ts   | 108 +++++++++
+ 16 files changed, 866 insertions(+), 48 deletions(-)
+ create mode 100644 packages/ai/src/auth-gateway/reset-plan.ts
+ create mode 100644 packages/ai/test/auth-oauth-ranking.test.ts
+ create mode 100644 packages/coding-agent/src/session/reset-plan.ts
+
+diff --git a/packages/ai/src/auth-gateway/dispatch.ts b/packages/ai/src/auth-gateway/dispatch.ts
+index 87723dea..4abaf5ea 100644
+--- a/packages/ai/src/auth-gateway/dispatch.ts
++++ b/packages/ai/src/auth-gateway/dispatch.ts
+@@ -28,6 +28,7 @@ import {
+ 	type Usage,
+ } from "../types";
+ import type { ClientUsageIdentity } from "../usage";
++import type { ResetPlan } from "./reset-plan";
+ import type { AuthGatewayClientScope } from "./clients";
+ import type { AuthGatewayServerOptions } from "./types";
+ 
+@@ -64,6 +65,8 @@ export interface AuthGatewayRouteOptions {
+ 	listModels?: () => Iterable<Model<Api>>;
+ 	/** Providers the host does not serve; `/v1/usage` and `/v1/credentials/check` leave their accounts out. */
+ 	excludeProviders?: ReadonlySet<string>;
++	/** What the host's saved-reset salvage plans, for `GET /v1/usage/reset-plan`; undefined when it runs none. */
++	resetPlan?: () => ResetPlan | undefined;
+ 	/** Upstream transport for every provider call; defaults to global `fetch`. Test seam. */
+ 	fetch?: FetchImpl;
+ 	/**
+diff --git a/packages/ai/src/auth-gateway/index.ts b/packages/ai/src/auth-gateway/index.ts
+index 8e0da608..f5c5fc49 100644
+--- a/packages/ai/src/auth-gateway/index.ts
++++ b/packages/ai/src/auth-gateway/index.ts
+@@ -2,6 +2,7 @@ export * from "./clients";
+ export * from "./dispatch";
+ export * from "./http";
+ export * from "./request-log";
++export * from "./reset-plan";
+ export * from "./session-state";
+ export * from "./stdio";
+ export * from "./tunnel";
+diff --git a/packages/ai/src/auth-gateway/reset-plan.ts b/packages/ai/src/auth-gateway/reset-plan.ts
+new file mode 100644
+index 00000000..b7d42e65
+--- /dev/null
++++ b/packages/ai/src/auth-gateway/reset-plan.ts
+@@ -0,0 +1,61 @@
++/**
++ * What a gateway's saved-reset salvage intends for each account, served by
++ * `GET /v1/usage/reset-plan`. The host that runs the salvage supplies it; names
++ * accounts by credential id only.
++ */
++export type ResetPlanState =
++	/** The window the reset refills is being filled; then the reset is spent. */
++	| "filling"
++	/** The current window ends by itself first; the reset is spent in the next one. */
++	| "next-window"
++	/** The sweep is about to spend it. */
++	| "due"
++	/** Saved, but not to be spent now: see the entry's `reason`. */
++	| "held";
++
++/** One account's saved reset and what the salvage forecasts for it. Times are epoch milliseconds. */
++export interface ResetPlanEntry {
++	provider: string;
++	credentialId: number;
++	creditId: string;
++	program?: string;
++	title?: string;
++	state: ResetPlanState;
++	/** The planner's own reason, e.g. `window-filling` or `cooldown`. */
++	reason: string;
++	expiresAt?: number;
++	/** The window the reset refills, as the plan saw it. */
++	limitId?: string;
++	used?: number;
++	resetsAt?: number;
++	/** The reset is spent once the window is this full. */
++	spendAtUsed?: number;
++	/** The account picker prefers the account so its window is full by then. Under `next-window`, this and the fields below describe the next window. */
++	drainBy?: number;
++	/** From then on the reset is spent even if the window is not full, at `minUsed` or more. */
++	spendBy?: number;
++	minUsed?: number;
++	/** From then on the reset is worth more elsewhere, or has expired. */
++	lostBy?: number;
++}
++
++/** One attempt to spend a saved reset; `code` is `reset` when it was spent. */
++export interface ResetPlanSpend {
++	provider: string;
++	credentialId: number;
++	creditId?: string;
++	at: number;
++	code: string;
++	limitId?: string;
++	used?: number;
++}
++
++export interface ResetPlan {
++	/** Providers whose saved resets the salvage may spend. */
++	providers: string[];
++	/** When the last sweep planned; absent until the first. */
++	plannedAt?: number;
++	plans: ResetPlanEntry[];
++	/** Attempts since the gateway started, newest first. */
++	spends: ResetPlanSpend[];
++}
+diff --git a/packages/ai/src/auth-gateway/server.ts b/packages/ai/src/auth-gateway/server.ts
+index 7bb34b98..96ba6f74 100644
+--- a/packages/ai/src/auth-gateway/server.ts
++++ b/packages/ai/src/auth-gateway/server.ts
+@@ -11,6 +11,8 @@
+  * Endpoints:
+  *   GET  /healthz                          → unauth; ok + version
+  *   GET  /v1/usage                         → aggregated provider usage (5-min per-credential cache via AuthStorage)
++ *   GET  /v1/usage/ranking                 → the order new conversations pick each provider's accounts in, and why
++ *   GET  /v1/usage/reset-plan              → what the saved-reset salvage plans for each account, and its spends
+  *   GET  /v1/usage/requests                → recent chat requests: usage by session and client thread (request-log.ts)
+  *   GET  /v1/credentials/check             → per-credential auth probe (diagnose 401s in a multi-account pool)
+  *   GET  /v1/models                        → list known models from the registry
+@@ -44,6 +46,7 @@ import * as openaiResponses from "../providers/openai-responses-server";
+ import * as piNative from "../providers/pi-native-server";
+ import { completeSimple, streamSimple } from "../stream";
+ import type { ResolvedApiKey } from "../auth-retry";
++import type { OAuthRanking } from "../auth/types";
+ import type { Api, AssistantMessage, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "../types";
+ import type { ClientUsageIdentity } from "../usage";
+ import { deterministicUuid } from "../utils/deterministic-id";
+@@ -903,6 +906,32 @@ async function handleUsage(opts: AuthGatewayRouteOptions, signal: AbortSignal):
+ 	return json(200, { generatedAt: Date.now(), reports: trimmed });
+ }
+ 
++/**
++ * `GET /v1/usage/ranking[?modelId=]`: for every provider with OAuth accounts,
++ * the order a new conversation would pick them in and why (see
++ * `AuthStorage.oauth.ranking`). Reads the same cached usage as routing and
++ * names accounts by credential id only.
++ */
++async function handleRanking(
++	opts: AuthGatewayRouteOptions,
++	params: URLSearchParams,
++	signal: AbortSignal,
++): Promise<Response> {
++	const modelId = params.get("modelId")?.trim() || undefined;
++	const providers = new Set<string>();
++	for (const entry of opts.storage.credentials.snapshot().credentials) {
++		if (entry.credential.type === "oauth" && !opts.excludeProviders?.has(entry.provider))
++			providers.add(entry.provider);
++	}
++	const rankings: OAuthRanking[] = [];
++	for (const provider of [...providers].sort()) {
++		if (signal.aborted) break;
++		const ranking = await opts.storage.oauth.ranking(provider, { modelId, signal });
++		if (ranking) rankings.push(ranking);
++	}
++	return json(200, { generatedAt: Date.now(), ...(modelId ? { modelId } : {}), rankings });
++}
++
+ /**
+  * Per-credential health probe surfaced on `GET /v1/credentials/check`. Tells
+  * the caller exactly which row in their broker is producing 401s — the
+@@ -987,6 +1016,8 @@ const VIDEO_JOB_PATH = /^\/v1\/videos\/([^/]+)(\/content)?$/;
+ const LOGGABLE_PATHS: Record<string, true> = {
+ 	"/v1/tunnel": true,
+ 	"/v1/usage": true,
++	"/v1/usage/ranking": true,
++	"/v1/usage/reset-plan": true,
+ 	"/v1/usage/requests": true,
+ 	"/v1/credentials/check": true,
+ 	"/v1/pi/stream": true,
+@@ -1083,6 +1114,21 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
+ 				return await handleUsage(opts, req.signal);
+ 			}
+ 
++			// The order new conversations pick each provider's accounts in, and why.
++			// Every client's accounts, so a scoped client cannot read it.
++			if (req.method === "GET" && pathname === "/v1/usage/ranking") {
++				if (client) return json(403, { error: GATEWAY_WIDE_ROUTE });
++				return await handleRanking(opts, new URL(req.url).searchParams, req.signal);
++			}
++
++			// What the saved-reset salvage plans; asks nothing upstream.
++			if (req.method === "GET" && pathname === "/v1/usage/reset-plan") {
++				if (client) return json(403, { error: GATEWAY_WIDE_ROUTE });
++				const plan = opts.resetPlan?.();
++				if (!plan) return json(404, { error: "this gateway spends no saved resets" });
++				return json(200, { generatedAt: Date.now(), ...plan });
++			}
++
+ 			// Recent chat requests, one record each, read by cursor. Covers every
+ 			// client's traffic, so a scoped client cannot read it.
+ 			if (req.method === "GET" && pathname === "/v1/usage/requests") {
+diff --git a/packages/ai/src/auth/oauth.ts b/packages/ai/src/auth/oauth.ts
+index ddaee6b4..319669ad 100644
+--- a/packages/ai/src/auth/oauth.ts
++++ b/packages/ai/src/auth/oauth.ts
+@@ -23,6 +23,7 @@ import type {
+ 	OAuthCredential,
+ 	OAuthLoginController,
+ 	OAuthLoginIdentity,
++	OAuthRanking,
+ 	OAuthRefreshByIdOptions,
+ 	OAuthSignOutOptions,
+ 	OAuthSignOutResult,
+@@ -317,6 +318,11 @@ export class OAuthAccounts implements OAuthApi {
+ 		});
+ 	}
+ 
++	ranking(provider: string, options?: AuthApiKeyOptions): Promise<OAuthRanking | undefined> {
++		if (this.#deps.overrides.suppressesOAuth(provider, false)) return Promise.resolve(undefined);
++		return this.#deps.selector.rankingPreview(provider, options);
++	}
++
+ 	/**
+ 	 * Resolve every stored OAuth credential for `provider` independently.
+ 	 *
+diff --git a/packages/ai/src/auth/rank.ts b/packages/ai/src/auth/rank.ts
+index 095d0ed3..e7adac07 100644
+--- a/packages/ai/src/auth/rank.ts
++++ b/packages/ai/src/auth/rank.ts
+@@ -61,6 +61,8 @@ export type UsageRankedCandidate<T extends AuthCredential> = UsageCandidate<T> &
+ 	secondaryRequiredDrain: number;
+ 	primaryUsed: number;
+ 	primaryRequiredDrain: number;
++	/** When a saved reset makes the secondary window's headroom due (see `lapsingResetDeadline`); absent when none does. */
++	secondaryDeadline?: number;
+ 	orderPos: number;
+ };
+ /** OAuth candidate with complete ranking metrics. */
+@@ -91,63 +93,96 @@ function compareUsageRankingMetric(left: number, right: number): number {
+ 	return Math.abs(delta) <= tolerance ? 0 : delta;
+ }
+ 
+-function compareUsageRankedCandidatePriority(
++/**
++ * The comparator step that orders two ranked candidates: `order` when every
++ * policy and usage step ties and stored or session order decides.
++ */
++export type UsageRankingStep =
++	| "blocked"
++	| "unblocks-later"
++	| "plan"
++	| "service-tier"
++	| "allowance-spent"
++	| "reserve"
++	| "priority-boost"
++	| "hot"
++	| "account-priority"
++	| "usage-measured"
++	| "secondary-drain"
++	| "secondary-used"
++	| "primary-drain"
++	| "primary-used"
++	| "order";
++
++function decideUsageRanking(
+ 	left: UsageRankedCandidate<AuthCredential>,
+ 	right: UsageRankedCandidate<AuthCredential>,
+ 	planGated: boolean,
+-): number {
+-	if (left.blocked !== right.blocked) return left.blocked ? 1 : -1;
++): [number, UsageRankingStep] {
++	if (left.blocked !== right.blocked) return [left.blocked ? 1 : -1, "blocked"];
+ 	if (left.blocked && right.blocked) {
+ 		const leftBlockedUntil = left.blockedUntil ?? Number.POSITIVE_INFINITY;
+ 		const rightBlockedUntil = right.blockedUntil ?? Number.POSITIVE_INFINITY;
+-		if (leftBlockedUntil !== rightBlockedUntil) return leftBlockedUntil - rightBlockedUntil;
+-		return 0;
++		if (leftBlockedUntil !== rightBlockedUntil) return [leftBlockedUntil - rightBlockedUntil, "unblocks-later"];
++		return [0, "order"];
+ 	}
+ 	if (planGated && left.planPriority !== right.planPriority) {
+-		return left.planPriority - right.planPriority;
++		return [left.planPriority - right.planPriority, "plan"];
+ 	}
+ 	// A requested service tier was asked for explicitly and only the accounts
+ 	// confirmed to offer it can deliver it, so they keep serving past their
+ 	// allowance and reserve, on paid overage if need be, until they are blocked.
+ 	const leftOffersTier = left.serviceTierOffered === true;
+ 	const rightOffersTier = right.serviceTierOffered === true;
+-	if (leftOffersTier !== rightOffersTier) return leftOffersTier ? -1 : 1;
++	if (leftOffersTier !== rightOffersTier) return [leftOffersTier ? -1 : 1, "service-tier"];
+ 	// Paid overage (Codex credits) never renews, so an account serving past its
+ 	// allowance yields to any sibling whose renewable allowance is left (#13889).
+-	if (left.allowanceSpent !== right.allowanceSpent) return left.allowanceSpent ? 1 : -1;
+-	if (left.inReserve !== right.inReserve) return left.inReserve ? 1 : -1;
++	if (left.allowanceSpent !== right.allowanceSpent) return [left.allowanceSpent ? 1 : -1, "allowance-spent"];
++	if (left.inReserve !== right.inReserve) return [left.inReserve ? 1 : -1, "reserve"];
+ 	// Neither is confirmed to offer the tier: one that may precedes one known not to.
+-	if (left.serviceTierOffered !== right.serviceTierOffered) return left.serviceTierOffered === false ? 1 : -1;
+-	if (left.hasPriorityBoost !== right.hasPriorityBoost) return left.hasPriorityBoost ? -1 : 1;
++	if (left.serviceTierOffered !== right.serviceTierOffered) {
++		return [left.serviceTierOffered === false ? 1 : -1, "service-tier"];
++	}
++	if (left.hasPriorityBoost !== right.hasPriorityBoost) return [left.hasPriorityBoost ? -1 : 1, "priority-boost"];
+ 	// Short-window guard: candidates whose primary (e.g. 5h) window is
+ 	// nearly exhausted rank behind cool ones regardless of drain urgency —
+ 	// overflow lands on the next-most-urgent cool account instead.
+ 	const leftHot = left.primaryUsed >= PRIMARY_WINDOW_HOT_FRACTION;
+ 	const rightHot = right.primaryUsed >= PRIMARY_WINDOW_HOT_FRACTION;
+-	if (leftHot !== rightHot) return leftHot ? 1 : -1;
++	if (leftHot !== rightHot) return [leftHot ? 1 : -1, "hot"];
+ 	// Configured priority is the user's order; a failed usage fetch says nothing
+ 	// about it, so it ranks ahead of measurement.
+-	if (left.accountPriority !== right.accountPriority) return right.accountPriority - left.accountPriority;
++	if (left.accountPriority !== right.accountPriority) {
++		return [right.accountPriority - left.accountPriority, "account-priority"];
++	}
+ 	// Within a priority, usage-backed candidates outrank unmeasured ones:
+ 	// required-drain scores are only comparable between measured windows, and
+ 	// the clockless headroom fallback (0..1) must not let an account whose
+ 	// usage fetch failed shadow a measured sibling.
+ 	const leftMeasured = left.usageMeasured;
+ 	const rightMeasured = right.usageMeasured;
+-	if (leftMeasured !== rightMeasured) return leftMeasured ? -1 : 1;
++	if (leftMeasured !== rightMeasured) return [leftMeasured ? -1 : 1, "usage-measured"];
+ 	// Required drain, descending: the account whose remaining quota must
+ 	// burn fastest to avoid expiring unused at its reset comes first, so
+ 	// staggered resets land at ~100% utilization instead of stranding
+ 	// headroom that a cooler sibling could have absorbed.
+ 	let metric = compareUsageRankingMetric(right.secondaryRequiredDrain, left.secondaryRequiredDrain);
+-	if (metric !== 0) return metric;
++	if (metric !== 0) return [metric, "secondary-drain"];
+ 	metric = compareUsageRankingMetric(left.secondaryUsed, right.secondaryUsed);
+-	if (metric !== 0) return metric;
++	if (metric !== 0) return [metric, "secondary-used"];
+ 	metric = compareUsageRankingMetric(right.primaryRequiredDrain, left.primaryRequiredDrain);
+-	if (metric !== 0) return metric;
++	if (metric !== 0) return [metric, "primary-drain"];
+ 	metric = compareUsageRankingMetric(left.primaryUsed, right.primaryUsed);
+-	if (metric !== 0) return metric;
+-	return 0;
++	if (metric !== 0) return [metric, "primary-used"];
++	return [0, "order"];
++}
++
++function compareUsageRankedCandidatePriority(
++	left: UsageRankedCandidate<AuthCredential>,
++	right: UsageRankedCandidate<AuthCredential>,
++	planGated: boolean,
++): number {
++	return decideUsageRanking(left, right, planGated)[0];
+ }
+ 
+ function compareUsageRankedCandidates(
+@@ -177,3 +212,25 @@ export function orderUsageRankedCandidates<T extends AuthCredential>(
+ 		serviceTierOffered: candidate.serviceTierOffered,
+ 	}));
+ }
++
++/** One ranked candidate in order, with why it stands behind the one before it. */
++export interface UsageRankingPlace<T extends AuthCredential> {
++	candidate: UsageRankedCandidate<T>;
++	/** Its short window is nearly full, so it waits behind cooler siblings. */
++	hot: boolean;
++	/** The comparator step that put it behind the previous candidate; absent for the first. */
++	behindBecause?: UsageRankingStep;
++}
++
++/** The candidates in ranking order, each with the step that placed it, for display. */
++export function explainUsageRankedCandidates<T extends AuthCredential>(
++	candidates: readonly UsageRankedCandidate<T>[],
++	planGated: boolean,
++): UsageRankingPlace<T>[] {
++	const sorted = [...candidates].sort((left, right) => compareUsageRankedCandidates(left, right, planGated));
++	return sorted.map((candidate, index) => ({
++		candidate,
++		hot: candidate.primaryUsed >= PRIMARY_WINDOW_HOT_FRACTION,
++		...(index === 0 ? {} : { behindBecause: decideUsageRanking(sorted[index - 1]!, candidate, planGated)[1] }),
++	}));
++}
+diff --git a/packages/ai/src/auth/select.ts b/packages/ai/src/auth/select.ts
+index a461191b..e6e5675f 100644
+--- a/packages/ai/src/auth/select.ts
++++ b/packages/ai/src/auth/select.ts
+@@ -19,6 +19,7 @@ import {
+ import type { AccountPolicies } from "./policy";
+ import { authCredentialEquals, type CredentialPool } from "./pool";
+ import {
++	explainUsageRankedCandidates,
+ 	orderUsageRankedCandidates,
+ 	planPriority,
+ 	type ApiKeyCandidate,
+@@ -36,6 +37,7 @@ import {
+ 	type AuthApiKeyOptions,
+ 	type AuthCredential,
+ 	type OAuthCredential,
++	type OAuthRanking,
+ 	oauthAccountKey,
+ 	type StoredAuthCredential,
+ } from "./types";
+@@ -128,6 +130,30 @@ function isSessionPinWarm(strategy: CredentialRankingStrategy | undefined, lastU
+  * Picks which stored credential serves a request: ordering, usage ranking, OAuth refresh ladder.
+  * Ranking reads only usage already known (`UsageService.known`): a request never waits on a quota fetch.
+  */
++/** What OAuth ranking reads for one request. */
++interface OAuthRankingArgs {
++	providerKey: string;
++	provider: string;
++	order: number[];
++	planGate: PlanGate | undefined;
++	tier: ServiceTierPreference | undefined;
++	waitForTierUsage: boolean;
++	credentials: OAuthSelection[];
++	credentialIds: readonly number[];
++	options?: AuthApiKeyOptions;
++	strategy?: CredentialRankingStrategy;
++	defaultReservePct?: number;
++	rankingContext: CredentialRankingContext;
++	blockScope?: string;
++	/** Scopes a block may live under for this request; reads honour all of them. */
++	blockScopes?: readonly string[];
++}
++
++/** A ranked candidate's lapsing-reset deadline field, present only when a reset is lapsing. */
++function deadlineField(deadline: number | undefined): { secondaryDeadline?: number } {
++	return deadline === undefined ? {} : { secondaryDeadline: deadline };
++}
++
+ export class CredentialSelector {
+ 	/** Tracks next credential index per provider:type key for round-robin distribution (non-session use). */
+ 	#providerRoundRobinIndex: Map<string, number> = new Map();
+@@ -611,23 +637,12 @@ export class CredentialSelector {
+ 		);
+ 	}
+ 
+-	async #rankOAuthSelections(args: {
+-		providerKey: string;
+-		provider: string;
+-		order: number[];
+-		planGate: PlanGate | undefined;
+-		tier: ServiceTierPreference | undefined;
+-		waitForTierUsage: boolean;
+-		credentials: OAuthSelection[];
+-		credentialIds: readonly number[];
+-		options?: AuthApiKeyOptions;
+-		strategy?: CredentialRankingStrategy;
+-		defaultReservePct?: number;
+-		rankingContext: CredentialRankingContext;
+-		blockScope?: string;
+-		/** Scopes a block may live under for this request; reads honour all of them. */
+-		blockScopes?: readonly string[];
+-	}): Promise<OAuthCandidate[]> {
++	async #rankOAuthSelections(args: OAuthRankingArgs): Promise<OAuthCandidate[]> {
++		return orderUsageRankedCandidates(await this.#rankedOAuthCandidates(args), args.planGate !== undefined);
++	}
++
++	/** Every OAuth selection with its ranking metrics, in evaluation order (unsorted). */
++	async #rankedOAuthCandidates(args: OAuthRankingArgs): Promise<RankedOAuthCandidate[]> {
+ 		const nowMs = Date.now();
+ 		const { strategy } = args;
+ 		const ranked: RankedOAuthCandidate[] = [];
+@@ -761,10 +776,119 @@ export class CredentialSelector {
+ 								strategy.windowDefaults.primaryMs,
+ 								lapsingResetDeadline(usage, primary, nowMs),
+ 							),
++				...(strategy === undefined ? {} : deadlineField(lapsingResetDeadline(usage, secondary, nowMs))),
+ 				orderPos,
+ 			});
+ 		}
+-		return orderUsageRankedCandidates(ranked, args.planGate !== undefined);
++		return ranked;
++	}
++
++	/**
++	 * The order a new conversation for `provider` would pick its OAuth accounts
++	 * in: the same usage policy and ranking {@link resolveOAuth} applies when no
++	 * session pin holds, with each place explained. Ranked accounts that tie
++	 * fall to stored order, as they do for a conversation; unranked ones are
++	 * listed by configured priority then stored order, where a conversation
++	 * starts at its session's hashed slot instead.
++	 */
++	async rankingPreview(provider: string, options?: AuthApiKeyOptions): Promise<OAuthRanking | undefined> {
++		await this.#deps.pool.adoptExternalChanges();
++		const credentials = this.#deps.pool
++			.credentials(provider)
++			.map((credential, index) => ({ credential, index }))
++			.filter((entry): entry is { credential: OAuthCredential; index: number } => entry.credential.type === "oauth");
++		if (credentials.length === 0) return undefined;
++		const ids = this.#deps.pool.entries(provider).map(entry => entry.id);
++		const providerKey = providerTypeKey(provider, "oauth");
++		const strategy = this.#deps.strategies(provider);
++		const rankingContext: CredentialRankingContext = { modelId: options?.modelId };
++		const blockScope = strategy?.blockScope?.(rankingContext);
++		const blockScopes = credentialBlockScopesForRequest(strategy, rankingContext, blockScope);
++		const planGate = strategy?.planGate?.(rankingContext);
++		const { policyReserveEnabled, checkUsage } = this.#oauthUsagePolicy(
++			provider,
++			credentials,
++			strategy,
++			planGate !== undefined,
++		);
++		const priorityOf = (selection: OAuthSelection): number =>
++			this.#deps.policies.forCredential(provider, selection.credential)?.priority ?? 0;
++		// Stored order seeds a new conversation's ranking; unranked, policy priority leads.
++		const storedOrder = credentials.map((_credential, index) => index);
++		const order = [...storedOrder].sort(
++			(left, right) => priorityOf(credentials[right]!) - priorityOf(credentials[left]!) || left - right,
++		);
++		const reservePct = policyReserveEnabled ? this.#deps.policies.defaultReservePct : undefined;
++		if (!checkUsage) {
++			return {
++				provider,
++				usageRanked: false,
++				...(reservePct === undefined ? {} : { reservePct }),
++				places: order.map((index, position) => {
++					const selection = credentials[index]!;
++					const blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, selection.index, blockScopes);
++					return {
++						credentialId: ids[selection.index] ?? -1,
++						position,
++						blocked: blockedUntil !== undefined,
++						...(blockedUntil === undefined ? {} : { blockedUntil }),
++						inReserve: false,
++						accountPriority: priorityOf(selection),
++						allowanceSpent: false,
++						priorityBoost: false,
++						hot: false,
++						usageMeasured: false,
++						planPriority: 0,
++						secondaryUsed: 0.5,
++						secondaryDrain: 0,
++						primaryUsed: 0.5,
++						primaryDrain: 0,
++					};
++				}),
++			};
++		}
++		const ranked = await this.#rankedOAuthCandidates({
++			providerKey,
++			provider,
++			planGate,
++			tier: undefined,
++			waitForTierUsage: false,
++			order: storedOrder,
++			credentials,
++			credentialIds: ids,
++			options,
++			strategy,
++			defaultReservePct: reservePct,
++			rankingContext,
++			blockScope,
++			blockScopes,
++		});
++		return {
++			provider,
++			usageRanked: true,
++			...(reservePct === undefined ? {} : { reservePct }),
++			places: explainUsageRankedCandidates(ranked, planGate !== undefined).map(
++				({ candidate, hot, behindBecause }, position) => ({
++					credentialId: ids[candidate.selection.index] ?? -1,
++					position,
++					blocked: candidate.blocked,
++					...(candidate.blockedUntil === undefined ? {} : { blockedUntil: candidate.blockedUntil }),
++					inReserve: candidate.inReserve,
++					accountPriority: candidate.accountPriority,
++					allowanceSpent: candidate.allowanceSpent,
++					priorityBoost: candidate.hasPriorityBoost,
++					hot,
++					usageMeasured: candidate.usageMeasured,
++					planPriority: candidate.planPriority,
++					secondaryUsed: candidate.secondaryUsed,
++					secondaryDrain: candidate.secondaryRequiredDrain,
++					...(candidate.secondaryDeadline === undefined ? {} : { secondaryDeadline: candidate.secondaryDeadline }),
++					primaryUsed: candidate.primaryUsed,
++					primaryDrain: candidate.primaryRequiredDrain,
++					...(behindBecause === undefined ? {} : { behindBecause }),
++				}),
++			),
++		};
+ 	}
+ 
+ 	/**
+diff --git a/packages/ai/src/auth/types.ts b/packages/ai/src/auth/types.ts
+index 29a32b84..f9ad70c0 100644
+--- a/packages/ai/src/auth/types.ts
++++ b/packages/ai/src/auth/types.ts
+@@ -1,5 +1,6 @@
+ import type { ApiKeyResolver, ResolvedApiKey } from "../auth-retry";
+ import type { SessionCredential } from "./affinity";
++import type { UsageRankingStep } from "./rank";
+ import type {
+ 	OAuthAuthInfo,
+ 	OAuthController,
+@@ -1218,6 +1219,54 @@ export interface OAuthSignOutResult {
+ 	signOutError?: string;
+ }
+ 
++/** One OAuth account's place in the order a new conversation picks, from {@link OAuthApi.ranking}. */
++export interface OAuthRankingPlace {
++	credentialId: number;
++	/** 0 for the account a new conversation goes to. */
++	position: number;
++	blocked: boolean;
++	/** When its block ends; absent when it is not blocked. */
++	blockedUntil?: number;
++	/** Within its usage reserve, so it waits behind siblings outside theirs. */
++	inReserve: boolean;
++	/** Its configured `priority`; 0 when unset. */
++	accountPriority: number;
++	/** Its renewable allowance is spent, so it would serve on paid overage. */
++	allowanceSpent: boolean;
++	/** A provider boost ranks it ahead (e.g. a fresh Codex 5h window). */
++	priorityBoost: boolean;
++	/** Its short window is nearly full, so it waits behind cooler siblings. */
++	hot: boolean;
++	/** Its usage was measured; unmeasured accounts follow measured ones. */
++	usageMeasured: boolean;
++	/** 0 when its plan serves the model, higher when it may not. */
++	planPriority: number;
++	/** Used fraction (0..1) of the long window ranking reads; 0.5 when unreported. */
++	secondaryUsed: number;
++	/** The long window's headroom to use per remaining hour: the most urgent goes first. */
++	secondaryDrain: number;
++	/** When a saved reset makes the long window's headroom due; absent when none does. */
++	secondaryDeadline?: number;
++	primaryUsed: number;
++	primaryDrain: number;
++	/** What put it behind the account before it; absent for the first. */
++	behindBecause?: UsageRankingStep;
++}
++
++/** The order a new conversation for one provider picks its OAuth accounts in, from {@link OAuthApi.ranking}. */
++export interface OAuthRanking {
++	provider: string;
++	/**
++	 * False when the provider's accounts are not ranked by usage (a lone account,
++	 * or no usage to rank by): they are picked in `places` order, which then
++	 * carries no metrics beyond blocks and priority.
++	 */
++	usageRanked: boolean;
++	/** The usage reserve applied, in percent; absent when no account policy turns it on. */
++	reservePct?: number;
++	places: OAuthRankingPlace[];
++}
++
+ /** OAuth login, access, account identity, and refresh operations. */
+ export interface OAuthApi {
+ 	/**
+@@ -1288,6 +1337,15 @@ export interface OAuthApi {
+ 	 * credential.
+ 	 */
+ 	accounts(provider: string, sessionId?: string): OAuthAccountSummary[];
++	/**
++	 * The order a new conversation for `provider` would pick its OAuth accounts
++	 * in, as routing ranks them now, with why each stands where it does. A
++	 * conversation already under way keeps its account while that is warm, and
++	 * a new one breaks exact ties by its own session, so this is the order for
++	 * the next new conversation, not a promise. Reads cached usage; never
++	 * refreshes tokens. Undefined when `provider` has no OAuth accounts.
++	 */
++	ranking(provider: string, options?: AuthApiKeyOptions): Promise<OAuthRanking | undefined>;
+ 	/**
+ 	 * Get the OAuth account identity for a provider, preferring the credential that
+ 	 * is session-sticky for `sessionId`. This is a read-only lookup for display and
+diff --git a/packages/ai/test/auth-oauth-ranking.test.ts b/packages/ai/test/auth-oauth-ranking.test.ts
+new file mode 100644
+index 00000000..b0cee073
+--- /dev/null
++++ b/packages/ai/test/auth-oauth-ranking.test.ts
+@@ -0,0 +1,215 @@
++import type { ResetPlan } from "@oh-my-pi/pi-ai/auth-gateway";
++import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
++import { hashAuthGatewayToken, startAuthGateway } from "@oh-my-pi/pi-ai/auth-gateway";
++import { type AuthAccountPolicies, AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
++import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
++import type { OAuthCredentials } from "@oh-my-pi/pi-ai/registry/oauth/types";
++import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
++import { TempDir } from "@oh-my-pi/pi-utils/temp";
++import { oauthCredential } from "./helpers/uai1";
++
++// `oauth.ranking` previews the order a new conversation picks accounts in;
++// these tests hold it to what `keys.get` really picks.
++
++const HOUR = 3_600_000;
++const DAY = 24 * HOUR;
++const A = "anthropic";
++
++function limit(windowId: "5h" | "7d", used: number, resetsInMs: number): UsageLimit {
++	return {
++		id: `${A}:${windowId}`,
++		label: windowId,
++		scope: { provider: A, windowId, shared: true },
++		window: {
++			id: windowId,
++			label: windowId,
++			durationMs: windowId === "5h" ? 5 * HOUR : 7 * DAY,
++			resetsAt: Date.now() + resetsInMs,
++		},
++		amount: { unit: "percent", used: used * 100, limit: 100, usedFraction: used, remainingFraction: 1 - used },
++	};
++}
++
++let dir: TempDir;
++let store: SqliteAuthCredentialStore;
++let storage: AuthStorage | undefined;
++const usage = new Map<string, UsageReport>();
++
++function setUsage(accountId: string, fiveUsed: number, weekUsed: number, weekResetsInMs = 5 * DAY): void {
++	usage.set(accountId, {
++		provider: A,
++		fetchedAt: Date.now(),
++		limits: [limit("5h", fiveUsed, 3 * HOUR), limit("7d", weekUsed, weekResetsInMs)],
++		metadata: { accountId },
++	});
++}
++
++async function setup(policies: AuthAccountPolicies, accounts: string[]): Promise<AuthStorage> {
++	const usageProvider: UsageProvider = {
++		id: A,
++		async fetchUsage(params) {
++			const id = params.credential.accountId;
++			return id ? (usage.get(id) ?? null) : null;
++		},
++	};
++	const auth = (storage = new AuthStorage(store, {
++		usageProviderResolver: p => (p === A ? usageProvider : undefined),
++		accountPolicies: policies,
++	}));
++	await auth.credentials.set(
++		A,
++		accounts.map(accountId =>
++			oauthCredential(accountId, { expires: Date.now() + 7 * DAY, accountId, email: `${accountId}@example.com` }),
++		),
++	);
++	return auth;
++}
++
++/** Account ids in the order `oauth.ranking` lists them, with the step behind each. */
++async function ranked(auth: AuthStorage): Promise<string[]> {
++	const ranking = await auth.oauth.ranking(A);
++	const byId = new Map(auth.oauth.accounts(A).map(account => [account.credentialId, account.accountId]));
++	return (ranking?.places ?? []).map(
++		place => `${byId.get(place.credentialId)}${place.behindBecause ? `:${place.behindBecause}` : ""}`,
++	);
++}
++
++beforeEach(async () => {
++	dir = await TempDir.create();
++	store = await SqliteAuthCredentialStore.open(dir.join("agent.db"));
++	usage.clear();
++	vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, all) => {
++		const credential = all[provider] as OAuthCredentials | undefined;
++		return credential?.accountId ? { apiKey: `api-${credential.accountId}`, newCredentials: credential } : null;
++	});
++});
++
++afterEach(async () => {
++	vi.restoreAllMocks();
++	if (storage) storage.close();
++	else store?.close();
++	storage = undefined;
++	await dir?.remove();
++});
++
++describe("oauth.ranking", () => {
++	const policies: AuthAccountPolicies = [
++		{ provider: A, account: { accountId: "a" }, priority: 10, reservePct: 15 },
++		{ provider: A, account: { accountId: "b" }, priority: 5 },
++	];
++
++	test("lists accounts in the order a new conversation picks them, naming the step behind each", async () => {
++		const auth = await setup(policies, ["a", "b", "c"]);
++		// a is inside its 15% reserve; b's 5h window is nearly full, short of the 10% default reserve; c is cool.
++		setUsage("a", 0.1, 0.9);
++		setUsage("b", 0.86, 0.2);
++		setUsage("c", 0.1, 0.2);
++		await auth.usage.reports?.();
++
++		expect(await ranked(auth)).toEqual(["c", "b:hot", "a:reserve"]);
++		const ranking = await auth.oauth.ranking(A);
++		expect(ranking?.usageRanked).toBe(true);
++		expect(ranking?.reservePct).toBeNumber();
++		const [first, second, third] = ranking!.places;
++		expect(first).toMatchObject({ position: 0, blocked: false, inReserve: false, hot: false, accountPriority: 0 });
++		expect(first?.behindBecause).toBeUndefined();
++		expect(second).toMatchObject({ position: 1, hot: true, inReserve: false, accountPriority: 5, primaryUsed: 0.86 });
++		expect(third).toMatchObject({ position: 2, inReserve: true, accountPriority: 10, secondaryUsed: 0.9 });
++		expect((await auth.keys.get(A, "new-conversation"))?.replace(/^api-/, "")).toBe("c");
++	});
++
++	test("puts configured priority first among accounts that tie before it, then drain", async () => {
++		const auth = await setup(policies, ["c", "b", "a"]);
++		setUsage("a", 0.1, 0.2);
++		setUsage("b", 0.1, 0.2);
++		setUsage("c", 0.1, 0.5, 6 * HOUR);
++		await auth.usage.reports?.();
++
++		expect(await ranked(auth)).toEqual(["a", "b:account-priority", "c:account-priority"]);
++		expect((await auth.keys.get(A, "new-conversation"))?.replace(/^api-/, "")).toBe("a");
++
++		// Without priorities the window that must drain fastest goes first.
++		storage?.setAccountPolicies({ accountPolicies: [], defaultReservePct: 10 });
++		expect(await ranked(auth)).toEqual(["c", "b:secondary-drain", "a:order"]);
++	});
++
++	test("a lone account is listed without usage ranking", async () => {
++		const auth = await setup([], ["solo"]);
++		const ranking = await auth.oauth.ranking(A);
++		expect(ranking).toMatchObject({ provider: A, usageRanked: false });
++		expect(ranking?.places).toHaveLength(1);
++		expect(ranking?.places[0]).toMatchObject({ position: 0, blocked: false });
++		expect(await auth.oauth.ranking("openai-codex")).toBeUndefined();
++	});
++});
++
++describe("GET /v1/usage/reset-plan", () => {
++	test("serves the host's plan to the gateway token, and nothing without one", async () => {
++		const auth = await setup([], ["a"]);
++		const scopedToken = "scoped-token";
++		let plan: ResetPlan | undefined;
++		const handle = startAuthGateway({
++			bind: "127.0.0.1:0",
++			bearerTokens: ["gateway-token"],
++			clients: [{ name: "ci", tokenSha256: hashAuthGatewayToken(scopedToken), models: [] }],
++			version: "test",
++			resolveModel: () => undefined,
++			resetPlan: () => plan,
++			storage: auth,
++		});
++		try {
++			const get = (token: string) =>
++				fetch(`http://127.0.0.1:${handle.port}/v1/usage/reset-plan`, {
++					headers: { Authorization: `Bearer ${token}` },
++				});
++			expect((await get("gateway-token")).status).toBe(404);
++			plan = { providers: [A], plannedAt: 1, plans: [], spends: [] };
++			expect((await get(scopedToken)).status).toBe(403);
++			expect(await (await get("gateway-token")).json()).toEqual({ generatedAt: expect.any(Number), ...plan });
++		} finally {
++			await handle.close();
++		}
++	});
++});
++
++describe("GET /v1/usage/ranking", () => {
++	test("serves every provider's ranking to the gateway token and refuses scoped clients", async () => {
++		const auth = await setup([], ["a", "b"]);
++		// b has less left but its week ends in 6 hours, so it must drain faster.
++		setUsage("a", 0.1, 0.2);
++		setUsage("b", 0.1, 0.6, 6 * HOUR);
++		await auth.usage.reports?.();
++		const scopedToken = "scoped-token";
++		const handle = startAuthGateway({
++			bind: "127.0.0.1:0",
++			bearerTokens: ["gateway-token"],
++			clients: [{ name: "ci", tokenSha256: hashAuthGatewayToken(scopedToken), models: [] }],
++			version: "test",
++			resolveModel: () => undefined,
++			storage: auth,
++		});
++		try {
++			const url = `http://127.0.0.1:${handle.port}/v1/usage/ranking?modelId=claude-test`;
++			const get = (token: string) => fetch(url, { headers: { Authorization: `Bearer ${token}` } });
++			expect((await get(scopedToken)).status).toBe(403);
++			const response = await get("gateway-token");
++			expect(response.status).toBe(200);
++			const body = (await response.json()) as {
++				generatedAt: number;
++				modelId?: string;
++				rankings: {
++					provider: string;
++					usageRanked: boolean;
++					places: { credentialId: number; position: number }[];
++				}[];
++			};
++			expect(body.modelId).toBe("claude-test");
++			expect(body.rankings.map(ranking => ranking.provider)).toEqual([A]);
++			const ids = new Map(auth.oauth.accounts(A).map(account => [account.accountId ?? "", account.credentialId]));
++			expect(body.rankings[0]?.places.map(place => place.credentialId)).toEqual([ids.get("b")!, ids.get("a")!]);
++			expect(JSON.stringify(body)).not.toContain("@example.com");
++		} finally {
++			await handle.close();
++		}
++	});
++});
+diff --git a/packages/coding-agent/src/cli/auth-gateway-cli.ts b/packages/coding-agent/src/cli/auth-gateway-cli.ts
+index 8fe4ab91..9ecee4fd 100644
+--- a/packages/coding-agent/src/cli/auth-gateway-cli.ts
++++ b/packages/coding-agent/src/cli/auth-gateway-cli.ts
+@@ -403,6 +403,10 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+ 	});
+ 	await rebuildCatalog();
+ 
++	// Spend saved resets about to expire unused, for the providers whose
++	// `claudeResets.*` or `codexResets.*` consent says `yes`.
++	const resetSalvage = startResetSalvage({ storage, settings, claudeFillFraction });
++
+ 	const handle = startAuthGateway({
+ 		storage,
+ 		bind,
+@@ -413,6 +417,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+ 		resolveModel: (id, options) => resolveGatewayModel(id, index, options, settings),
+ 		listModels: () => index.qualified.values(),
+ 		excludeProviders: new Set(cfgDisabledProviders.get(settings)),
++		resetPlan: () => resetSalvage?.plan(),
+ 		clients,
+ 	});
+ 	process.stdout.write(`auth-gateway listening on ${handle.url}\n`);
+@@ -428,9 +433,6 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+ 	}
+ 	process.stdout.write(`upstream broker: ${brokerConfig.url}\n`);
+ 
+-	// Spend saved resets about to expire unused, for the providers whose
+-	// `claudeResets.*` or `codexResets.*` consent says `yes`.
+-	const resetSalvage = startResetSalvage({ storage, settings, claudeFillFraction });
+ 	if (resetSalvage) {
+ 		process.stdout.write(`reset salvage: ${resetSalvageProviders(settings).join(", ")}\n`);
+ 	}
+diff --git a/packages/coding-agent/src/session/reset-plan.ts b/packages/coding-agent/src/session/reset-plan.ts
+new file mode 100644
+index 00000000..1e8fe0c9
+--- /dev/null
++++ b/packages/coding-agent/src/session/reset-plan.ts
+@@ -0,0 +1,93 @@
++/**
++ * What a saved-reset sweep intends for each Claude account, for display. It
++ * restates the planner's decision (`planClaudeResetRedemptions`) with the times
++ * behind it, and decides nothing itself.
++ */
++import type { ResetCreditAccountStatus, UsageLimit } from "@oh-my-pi/pi-ai";
++import type { ResetPlanEntry, ResetPlanState } from "@oh-my-pi/pi-ai/auth-gateway/reset-plan";
++import { lapsingResetLostBy } from "@oh-my-pi/pi-ai/auth/usage-report";
++import {
++	CLAUDE_SALVAGE_PROGRAM,
++	type ClaudeResetPlan,
++	type ClaudeResetPlanInput,
++	claudeCoveredLimits,
++	claudeResetWindow,
++	fillingClaudeLimit,
++} from "./claude-auto-reset";
++import { resetWindowMode, SALVAGE_MIN_USED_FRACTION } from "./codex-auto-reset";
++
++/** The planner's account key is `provider|org|credential id`. */
++export function resetPlanCredentialId(accountKey: string): number {
++	return Number(accountKey.split("|").at(-1));
++}
++
++/** The planner reasons that are not `held`. */
++const STATES: Partial<Record<string, ResetPlanState>> = {
++	due: "due",
++	"window-filling": "filling",
++	"next-window": "next-window",
++};
++
++/** The window that follows `limit`'s current one. */
++function nextWindow(limit: UsageLimit): UsageLimit | undefined {
++	const { window } = limit;
++	if (!window?.resetsAt || !window.durationMs) return undefined;
++	return { ...limit, window: { ...window, resetsAt: window.resetsAt + window.durationMs } };
++}
++
++/**
++ * Forecast each account's next full reset from one sweep's `input` and the
++ * `plan` it gave. An account with no such reset to spend has no entry.
++ */
++export function describeClaudeResetPlans(input: ClaudeResetPlanInput, plan: ClaudeResetPlan): ResetPlanEntry[] {
++	const { modes, salvageFill, salvageHorizonMs } = input.settings;
++	const due = new Map(plan.actions.map(action => [action.target.credentialId, action]));
++	const reasons = new Map(plan.skipped.map(skip => [resetPlanCredentialId(skip.accountKey), skip.reason]));
++	return input.statuses.flatMap((status: ResetCreditAccountStatus): ResetPlanEntry[] => {
++		const credit = status.credits.find(candidate => candidate.id === status.nextCreditId);
++		if (!credit || credit.program !== CLAUDE_SALVAGE_PROGRAM || credit.usable !== true) return [];
++		const expiresAt = credit.expiresAt ? Date.parse(credit.expiresAt) : Number.NaN;
++		if (Number.isFinite(expiresAt) && expiresAt <= input.nowMs) return [];
++		const { credentialId } = status;
++		const action = due.get(credentialId);
++		const filling = fillingClaudeLimit(claudeCoveredLimits(status.report?.limits ?? [], credit), credit);
++		// The sweep spends only on a `yes`, which the planner leaves to it and
++		// checks last: without one the reset is never spent, however full the window.
++		const governing = action?.window ?? (filling && claudeResetWindow(credit, [filling.limit.id]));
++		const consented = governing === undefined || resetWindowMode(modes, governing) === "yes";
++		const reason = !consented ? "window-disabled" : action ? "due" : (reasons.get(credentialId) ?? "disabled");
++		const entry: ResetPlanEntry = {
++			provider: status.provider,
++			credentialId,
++			creditId: credit.id,
++			program: credit.program,
++			...(credit.title ? { title: credit.title } : {}),
++			state: STATES[reason] ?? "held",
++			reason,
++			...(Number.isFinite(expiresAt) ? { expiresAt } : {}),
++			...(filling
++				? { limitId: filling.limit.id, used: filling.used, resetsAt: filling.limit.window?.resetsAt }
++				: {}),
++		};
++		if (!consented || !filling || !salvageFill || !Number.isFinite(expiresAt)) return [entry];
++		// A reset left for the next window is described by that window.
++		const next = entry.state === "next-window";
++		const window = next ? nextWindow(filling.limit) : filling.limit;
++		const from = next ? (filling.limit.window?.resetsAt ?? input.nowMs) : input.nowMs;
++		const lostBy = window && lapsingResetLostBy(window, expiresAt, Math.max(from, input.nowMs));
++		if (lostBy === undefined) return [entry];
++		const spendBy = lostBy - Math.min(salvageFill.fallbackMs, salvageHorizonMs);
++		return [
++			{
++				...entry,
++				// Too empty to spend on yet, but the picker is already filling it.
++				...(reason === "window-mostly-free" && input.nowMs < spendBy ? { state: "filling" as const } : {}),
++				spendAtUsed: salvageFill.fraction,
++				drainBy: lostBy - salvageHorizonMs,
++				spendBy,
++				minUsed: SALVAGE_MIN_USED_FRACTION,
++				lostBy,
++			},
++		];
++	});
++}
+diff --git a/packages/coding-agent/src/session/reset-salvage.ts b/packages/coding-agent/src/session/reset-salvage.ts
+index 14cb0912..83d15ea1 100644
+--- a/packages/coding-agent/src/session/reset-salvage.ts
++++ b/packages/coding-agent/src/session/reset-salvage.ts
+@@ -23,6 +23,7 @@ import type {
+ 	ResetCreditRedeemOutcome,
+ 	UsageReport,
+ } from "@oh-my-pi/pi-ai";
++import type { ResetPlan, ResetPlanEntry, ResetPlanSpend } from "@oh-my-pi/pi-ai/auth-gateway/reset-plan";
+ import { setLapsingResetLead } from "@oh-my-pi/pi-ai/auth/usage-report";
+ import { logger } from "@oh-my-pi/pi-utils";
+ import type { Settings } from "../config/settings";
+@@ -45,6 +46,7 @@ import {
+ 	resetPlanSettings,
+ 	resetWindowMode,
+ } from "./codex-auto-reset";
++import { describeClaudeResetPlans, resetPlanCredentialId } from "./reset-plan";
+ import { checkCodexBalance, logResetSpend, resetLockPath, withResetFence } from "./reset-fence";
+ import { cfgClaudeResets, cfgCodexResets, resetWindowModes } from "./settings";
+ 
+@@ -90,6 +92,9 @@ function claudePlanSettings(settings: Settings, fillFraction: number) {
+ 	return { ...plan, salvageFill: { fraction: fillFraction, fallbackMs: CLAUDE_SALVAGE_FALLBACK_MS } };
+ }
+ 
++/** Spend attempts kept for {@link ResetSalvage.plan}. */
++const PLAN_SPENDS_KEPT = 100;
++
+ /** Why a Claude reset about to be lost is waiting: logged when it changes, so the wait is visible. */
+ const WAITING_REASONS: ReadonlySet<string> = new Set(["window-filling", "next-window"]);
+ 
+@@ -118,6 +123,8 @@ export interface ResetSalvageOptions {
+ export interface ResetSalvage {
+ 	/** Plan and spend once. Resolves with the credential ids whose reset was spent. */
+ 	sweep(signal?: AbortSignal): Promise<number[]>;
++	/** What the last sweep planned, and every attempt so far. Asks nothing upstream. */
++	plan(): ResetPlan;
+ }
+ 
+ /** Providers a headless sweep may spend for: at least one of their windows consents with `yes`. */
+@@ -140,8 +147,8 @@ export function createResetSalvage(options: ResetSalvageOptions): ResetSalvage {
+ 		}
+ 		for (const [accountKey, reason] of now) {
+ 			if (waiting.get(accountKey) === reason) continue;
+-			// The key is provider|org|credential id: log the credential id, as spends do.
+-			const credentialId = Number(accountKey.split("|").at(-1));
++			// Log the credential id, as spends do.
++			const credentialId = resetPlanCredentialId(accountKey);
+ 			logger.info("reset-salvage: saved reset waiting", { provider: "anthropic", credentialId, reason });
+ 		}
+ 		waiting.clear();
+@@ -151,6 +158,28 @@ export function createResetSalvage(options: ResetSalvageOptions): ResetSalvage {
+ 		storage.resets.list({ provider: "openai-codex", baseUrlResolver, signal: AbortSignal.timeout(10_000) });
+ 	// Saved resets change over days, so sweeps share one Codex listing for a while.
+ 	let codexListing: { at: number; statuses: ResetCreditAccountStatus[] } | undefined;
++	let plannedAt: number | undefined;
++	let plans: ResetPlanEntry[] = [];
++	const spends: ResetPlanSpend[] = [];
++	/** Log an attempt and keep it for {@link ResetSalvage.plan}; a spent reset leaves the plan. */
++	const record = (attempt: Parameters<typeof logResetSpend>[0], action: SalvageAction): void => {
++		logResetSpend(attempt);
++		const { provider, credentialId } = action.target;
++		const creditId = attempt.creditId ?? action.target.creditId;
++		spends.unshift({
++			provider,
++			credentialId,
++			...(creditId ? { creditId } : {}),
++			at: Date.now(),
++			code: attempt.code,
++			...(action.salvageWindow ? { limitId: action.salvageWindow } : {}),
++			...(action.salvageUsedFraction === undefined ? {} : { used: action.salvageUsedFraction }),
++		});
++		spends.length = Math.min(spends.length, PLAN_SPENDS_KEPT);
++		if (attempt.code === "reset") {
++			plans = plans.filter(entry => entry.provider !== provider || entry.credentialId !== credentialId);
++		}
++	};
+ 
+ 	async function plan(provider: SalvageProvider, reports: UsageReport[]): Promise<SalvageAction[]> {
+ 		const shared = {
+@@ -180,13 +209,15 @@ export function createResetSalvage(options: ResetSalvageOptions): ResetSalvage {
+ 		// lists nothing here: listing probes every account in turn, which a large pool
+ 		// neither finishes in time nor stays within the endpoint's rate limit for. The
+ 		// redeem checks the one account's live offer and refuses one that changed.
+-		const planned = planClaudeResetRedemptions({
++		const input = {
+ 			...shared,
+ 			settings: claudePlanSettings(settings, claudeFill),
+ 			reports,
+ 			statuses: claudeResetStatusesFromReports(storage.oauth.accounts(provider), reports),
+-		});
++		};
++		const planned = planClaudeResetRedemptions(input);
+ 		logWaits(planned.skipped);
++		plans = describeClaudeResetPlans(input, planned);
+ 		return planned.actions;
+ 	}
+ 
+@@ -238,14 +269,14 @@ export function createResetSalvage(options: ResetSalvageOptions): ResetSalvage {
+ 				coordinator.attemptedKeys.delete(action.attemptKey);
+ 				coordinator.deferredUntilByKey.set(action.attemptKey, Date.now() + REDEEM_RETRY_DEFER_MS);
+ 				logger.warn("reset-salvage: redeem threw, deferred", { provider, credentialId, error: String(error) });
+-				logResetSpend({ ...attempt, code: "error", error: String(error) });
++				record({ ...attempt, code: "error", error: String(error) }, action);
+ 				continue;
+ 			}
+ 			if (!outcome) {
+-				logResetSpend({ ...attempt, code: fencedBy !== undefined ? "fenced" : "balance_spent", marker: fencedBy });
++				record({ ...attempt, code: fencedBy !== undefined ? "fenced" : "balance_spent", marker: fencedBy }, action);
+ 				continue;
+ 			}
+-			logResetSpend({ ...attempt, code: outcome.code, creditId: outcome.creditId, cleared: outcome.cleared });
++			record({ ...attempt, code: outcome.code, creditId: outcome.creditId, cleared: outcome.cleared }, action);
+ 			if (!isTerminalRedeemOutcome(outcome.code)) {
+ 				coordinator.attemptedKeys.delete(action.attemptKey);
+ 				coordinator.deferredUntilByKey.set(action.attemptKey, Date.now() + REDEEM_RETRY_DEFER_MS);
+@@ -267,11 +298,19 @@ export function createResetSalvage(options: ResetSalvageOptions): ResetSalvage {
+ 	}
+ 
+ 	return {
++		plan: () => ({
++			providers: resetSalvageProviders(settings),
++			...(plannedAt === undefined ? {} : { plannedAt }),
++			plans: [...plans],
++			spends: [...spends],
++		}),
+ 		async sweep(signal) {
+ 			const providers = resetSalvageProviders(settings);
++			if (!providers.includes("anthropic")) plans = [];
+ 			if (providers.length === 0) return [];
+ 			const reports = await storage.usage.reports({ baseUrlResolver, signal });
+ 			if (!reports) return [];
++			plannedAt = Date.now();
+ 			const spent: number[] = [];
+ 			for (const provider of providers) {
+ 				if (!reports.some(report => report.provider === provider)) continue;
+@@ -297,7 +336,7 @@ export function createResetSalvage(options: ResetSalvageOptions): ResetSalvage {
+ export function startResetSalvage(
+ 	options: ResetSalvageOptions,
+ 	intervalMs = RESET_SALVAGE_INTERVAL_MS,
+-): { stop(): void } | undefined {
++): { stop(): void; plan(): ResetPlan } | undefined {
+ 	if (resetSalvageProviders(options.settings).length === 0) return undefined;
+ 	// From the start, not the first sweep; then again with each sweep's settings.
+ 	aimClaudeDrain(options.settings);
+@@ -319,6 +358,7 @@ export function startResetSalvage(
+ 	first.unref();
+ 	timer.unref();
+ 	return {
++		plan: () => salvage.plan(),
+ 		stop() {
+ 			clearTimeout(first);
+ 			clearInterval(timer);
+diff --git a/packages/coding-agent/src/thread/services/auth-protocol.ts b/packages/coding-agent/src/thread/services/auth-protocol.ts
+index 2a3c3557..6766e315 100644
+--- a/packages/coding-agent/src/thread/services/auth-protocol.ts
++++ b/packages/coding-agent/src/thread/services/auth-protocol.ts
+@@ -51,6 +51,7 @@ import type {
+ 	OAuthAccessResolution,
+ 	OAuthAccountIdentity,
+ 	OAuthAccountSummary,
++	OAuthRanking,
+ 	OAuthCredential,
+ 	OAuthLoginController,
+ 	OAuthLoginIdentity,
+@@ -225,6 +226,7 @@ export type AuthStorageProtocol = {
+ 	"oauth.accounts": RpcMethod<[provider: string, sessionId?: string], OAuthAccountSummary[]>;
+ 	"oauth.identity": RpcMethod<[provider: string, sessionId?: string], OAuthAccountIdentity | undefined>;
+ 	"oauth.policy": RpcMethod<[provider: string, identity: OAuthAccountIdentity], AuthAccountPolicy | undefined>;
++	"oauth.ranking": RpcMethod<[provider: string, options?: AuthApiKeyOptions], OAuthRanking | undefined>;
+ 	"oauth.refresh": RpcMethod<
+ 		[id: number, signal?: AbortSignal, options?: OAuthRefreshByIdOptions],
+ 		AuthCredentialSnapshotEntry
+diff --git a/packages/coding-agent/src/thread/services/auth-remote.ts b/packages/coding-agent/src/thread/services/auth-remote.ts
+index e230a2d8..862119cf 100644
+--- a/packages/coding-agent/src/thread/services/auth-remote.ts
++++ b/packages/coding-agent/src/thread/services/auth-remote.ts
+@@ -303,6 +303,7 @@ class RemoteOAuth
+ 			accessById: "call",
+ 			accounts: "callSync",
+ 			policy: "callSync",
++			ranking: "call",
+ 			refresh: "call",
+ 			signOut: "call",
+ 		},
+diff --git a/packages/coding-agent/src/thread/services/auth.ts b/packages/coding-agent/src/thread/services/auth.ts
+index c8c54c03..a9213e8f 100644
+--- a/packages/coding-agent/src/thread/services/auth.ts
++++ b/packages/coding-agent/src/thread/services/auth.ts
+@@ -246,6 +246,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
+ 		"oauth.accounts": (storage, provider, sessionId) => storage.oauth.accounts(provider, sessionId),
+ 		"oauth.identity": (storage, provider, sessionId) => storage.oauth.identity(provider, sessionId),
+ 		"oauth.policy": (storage, provider, identity) => storage.oauth.policy(provider, identity),
++		"oauth.ranking": (storage, provider, options) => storage.oauth.ranking(provider, options),
+ 		"oauth.refresh": (storage, id, signal, options) => storage.oauth.refresh(id, signal, options),
+ 		"oauth.signOut": (storage, provider, id, options) => storage.oauth.signOut(provider, id, options),
+ 
+diff --git a/packages/coding-agent/test/reset-salvage.test.ts b/packages/coding-agent/test/reset-salvage.test.ts
+index a9d3ff02..eb7c5a44 100644
+--- a/packages/coding-agent/test/reset-salvage.test.ts
++++ b/packages/coding-agent/test/reset-salvage.test.ts
+@@ -198,6 +198,114 @@ describe("reset salvage", () => {
+ 		expect(full.listed).toEqual([]);
+ 	});
+ 
++	it("forecasts each Claude reset with the times behind it, and records the spend", async () => {
++		const settings = Settings.isolated({
++			"claudeResets.autoRedeemWeekly": "yes",
++			"claudeResets.salvageHorizonHours": 48,
++		});
++		const forecast = async (report: UsageReport) => {
++			const { storage } = fakeStorage(report, claudeStatus);
++			const salvage = createResetSalvage({ storage, settings, coordinator });
++			expect(salvage.plan()).toEqual({ providers: ["anthropic"], plans: [], spends: [] });
++			await salvage.sweep();
++			return salvage.plan();
++		};
++
++		// The reset expires in this window: fill, then spend.
++		const report = claudeReport(0.6);
++		const expiresAt = Date.parse(report.resetCredits!.credits![0]!.expiresAt!);
++		const filling = await forecast(report);
++		expect(filling.plannedAt).toBeNumber();
++		expect(filling.plans).toEqual([
++			{
++				provider: "anthropic",
++				credentialId: CREDENTIAL_ID,
++				creditId: "full-reset",
++				program: "cedar_ember",
++				state: "filling",
++				reason: "window-filling",
++				expiresAt,
++				limitId: "anthropic:7d",
++				used: 0.6,
++				resetsAt: report.limits[0]!.window!.resetsAt!,
++				spendAtUsed: 0.98,
++				drainBy: expiresAt - 48 * HOUR,
++				spendBy: expiresAt - 6 * HOUR,
++				minUsed: 0.25,
++				lostBy: expiresAt,
++			},
++		]);
++		expect(JSON.stringify(filling)).not.toContain(EMAIL);
++
++		// A full week ending in an hour resets by itself; the plan is about the next one.
++		const ending = claudeReport(1);
++		ending.limits[0]!.window!.resetsAt = Date.now() + HOUR;
++		const endingExpiry = Date.parse(ending.resetCredits!.credits![0]!.expiresAt!);
++		expect((await forecast(ending)).plans).toMatchObject([
++			{
++				state: "next-window",
++				used: 1,
++				resetsAt: ending.limits[0]!.window!.resetsAt,
++				spendBy: endingExpiry - 6 * HOUR,
++				lostBy: endingExpiry,
++			},
++		]);
++
++		// Spent: it leaves the plan and is recorded.
++		const spent = await forecast(claudeReport(1));
++		expect(spent.plans).toEqual([]);
++		expect(spent.spends).toMatchObject([
++			{ provider: "anthropic", credentialId: CREDENTIAL_ID, code: "reset", limitId: "anthropic:7d", used: 1 },
++		]);
++	});
++
++	it("forecasts filling for a barely used account, and held once its last chance passes", async () => {
++		const settings = Settings.isolated({
++			"claudeResets.autoRedeemWeekly": "yes",
++			"claudeResets.salvageHorizonHours": 48,
++		});
++		const forecast = async (expiresInMs: number) => {
++			const report = claudeReport(0.05);
++			report.resetCredits!.credits![0]!.expiresAt = new Date(Date.now() + expiresInMs).toISOString();
++			const salvage = createResetSalvage({
++				storage: fakeStorage(report, claudeStatus).storage,
++				settings,
++				coordinator,
++			});
++			await salvage.sweep();
++			return salvage.plan().plans;
++		};
++		expect(await forecast(2 * DAY)).toMatchObject([{ state: "filling", reason: "window-mostly-free" }]);
++		expect(await forecast(2 * HOUR)).toMatchObject([{ state: "held", reason: "window-mostly-free" }]);
++	});
++
++	it.each(["no", "unset"] as const)("forecasts no spend for a week whose consent is `%s`", async consent => {
++		const settings = Settings.isolated({
++			"claudeResets.autoRedeem5h": "yes",
++			...(consent === "no" ? { "claudeResets.autoRedeemWeekly": "no" } : {}),
++		});
++		for (const used of [0.6, 1]) {
++			const { storage, redeemed } = fakeStorage(claudeReport(used), claudeStatus);
++			const salvage = createResetSalvage({ storage, settings, coordinator });
++			await salvage.sweep();
++			expect(redeemed).toEqual([]);
++			const [entry] = salvage.plan().plans;
++			expect(entry).toMatchObject({ state: "held", reason: "window-disabled" });
++			expect(entry?.spendBy).toBeUndefined();
++		}
++	});
++
++	it("shows why a reset is held after an attempt that may pass", async () => {
++		const settings = Settings.isolated({ "claudeResets.autoRedeemWeekly": "yes" });
++		const limited = { ok: false, code: "credit_list_failed", provider: "anthropic" } as ResetCreditRedeemOutcome;
++		const { storage } = fakeStorage(claudeReport(1), claudeStatus, limited);
++		const salvage = createResetSalvage({ storage, settings, coordinator });
++		await salvage.sweep();
++		expect(salvage.plan()).toMatchObject({ plans: [{ state: "due" }], spends: [{ code: "credit_list_failed" }] });
++		await salvage.sweep();
++		expect(salvage.plan().plans).toMatchObject([{ state: "held", reason: "deferred" }]);
++	});
++
+ 	it("backs off after a rate-limited Claude check instead of asking again each sweep", async () => {
+ 		const settings = Settings.isolated({ "claudeResets.autoRedeemWeekly": "yes" });
+ 		const limited = { ok: false, code: "credit_list_failed", provider: "anthropic" } as ResetCreditRedeemOutcome;
