@@ -118,10 +118,10 @@ index 31c3df0b..8fe4ab91 100644
  		try {
  			await handle.close();
 diff --git a/packages/coding-agent/src/session/claude-auto-reset.ts b/packages/coding-agent/src/session/claude-auto-reset.ts
-index 4c2b4797..52526dcb 100644
+index 6f32be56..d5eff482 100644
 --- a/packages/coding-agent/src/session/claude-auto-reset.ts
 +++ b/packages/coding-agent/src/session/claude-auto-reset.ts
-@@ -8,6 +8,7 @@ import {
+@@ -9,6 +9,7 @@ import {
  	type UsageResetCredit,
  	type UsageResetCreditDetail,
  } from "@oh-my-pi/pi-ai";
@@ -129,7 +129,7 @@ index 4c2b4797..52526dcb 100644
  import { claudeRankingStrategy } from "@oh-my-pi/pi-ai/usage/claude";
  import {
  	ATTEMPT_COOLDOWN_MS,
-@@ -57,6 +58,8 @@ export type ClaudeResetSkipReason =
+@@ -58,6 +59,8 @@ export type ClaudeResetSkipReason =
  	| "no-expiring-credit"
  	| "unsupported-program"
  	| "window-mostly-free"
@@ -137,8 +137,8 @@ index 4c2b4797..52526dcb 100644
 +	| "next-window"
  	| "already-attempted"
  	| "deferred"
- 	| "cooldown";
-@@ -73,6 +76,15 @@ export interface ClaudeResetPlanInput {
+ 	| "cooldown"
+@@ -75,6 +78,15 @@ export interface ClaudeResetPlanInput {
  		minBlockedMinutes: number;
  		keepCredits: number;
  		salvageHorizonMs: number;
@@ -154,7 +154,7 @@ index 4c2b4797..52526dcb 100644
  	};
  	/** Fresh usage for every stored Claude account. */
  	reports: UsageReport[] | null;
-@@ -231,6 +243,22 @@ export function claudeCoveredLimits(limits: readonly UsageLimit[], credit: Usage
+@@ -257,6 +269,22 @@ export function claudeCoveredLimits(limits: readonly UsageLimit[], credit: Usage
  	return limits.filter(limit => clears.has(limit.id) && (only === undefined || limit.id === only));
  }
  
@@ -177,7 +177,7 @@ index 4c2b4797..52526dcb 100644
  /**
   * The fullest covered limit by the report's or the grant's own used fraction: what a
   * salvage spend restores. A tie with the 5h window goes to the other limit, so a
-@@ -562,11 +590,28 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
+@@ -647,11 +675,28 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
  			skip("unsupported-program");
  			continue;
  		}
@@ -207,7 +207,7 @@ index 4c2b4797..52526dcb 100644
  		) {
  			skip("no-expiring-credit");
  			continue;
-@@ -594,14 +639,24 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
+@@ -679,14 +724,24 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
  		}
  		const fullest = fullestClaudeLimit(covered, snapshot.credit);
  		// A Fable grant restores only Fable usage, so even a last-chance spend needs some.
@@ -558,10 +558,10 @@ index 00000000..566c6659
 +	};
 +}
 diff --git a/packages/coding-agent/test/claude-auto-reset.test.ts b/packages/coding-agent/test/claude-auto-reset.test.ts
-index ca03dcb0..4ae445a9 100644
+index d29e7a99..067a393e 100644
 --- a/packages/coding-agent/test/claude-auto-reset.test.ts
 +++ b/packages/coding-agent/test/claude-auto-reset.test.ts
-@@ -561,6 +561,105 @@ describe("planClaudeResetRedemptions: expiry salvage", () => {
+@@ -681,6 +681,105 @@ describe("planClaudeResetRedemptions: expiry salvage", () => {
  	});
  });
  

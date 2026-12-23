@@ -40,7 +40,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 packages/ai/test/auth-lapsing-reset-drain.test.ts
 
 diff --git a/packages/ai/src/auth/select.ts b/packages/ai/src/auth/select.ts
-index 4bf51c2b..f6ec6bc9 100644
+index bf972461..a461191b 100644
 --- a/packages/ai/src/auth/select.ts
 +++ b/packages/ai/src/auth/select.ts
 @@ -42,6 +42,7 @@ import {
@@ -51,8 +51,8 @@ index 4bf51c2b..f6ec6bc9 100644
  	normalizeUsageFraction,
  	remainingUsageFraction,
  	scopedUsageLimits,
-@@ -287,9 +288,19 @@ export class CredentialSelector {
- 				hasPriorityBoost: strategy.hasPriorityBoost?.(primary, primaryUncapped, args.rankingContext) ?? false,
+@@ -288,9 +289,19 @@ export class CredentialSelector {
+ 					strategy.hasPriorityBoost?.(primary, primaryUncapped, args.rankingContext, usage) ?? false,
  				planPriority: 0,
  				secondaryUsed: normalizeUsageFraction(secondary),
 -				secondaryRequiredDrain: windowRequiredDrain(secondary, nowMs, strategy.windowDefaults.secondaryMs),
@@ -73,7 +73,7 @@ index 4bf51c2b..f6ec6bc9 100644
  				orderPos,
  			});
  		}
-@@ -706,10 +717,24 @@ export class CredentialSelector {
+@@ -732,10 +743,24 @@ export class CredentialSelector {
  				serviceTierOffered,
  				secondaryUsed: strategy ? normalizeUsageFraction(secondary) : 0,
  				secondaryRequiredDrain:

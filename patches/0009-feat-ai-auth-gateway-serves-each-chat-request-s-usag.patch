@@ -830,10 +830,10 @@ index a2b82e73..243f204a 100644
  	 * Handle a pre-stream failure of the planned request. Returns how to resend
  	 * it when the server refused it for a thread reason; `undefined` leaves the
 diff --git a/packages/ai/src/providers/anthropic.ts b/packages/ai/src/providers/anthropic.ts
-index a4ed7c77..669acda7 100644
+index c84bdc58..92a6be23 100644
 --- a/packages/ai/src/providers/anthropic.ts
 +++ b/packages/ai/src/providers/anthropic.ts
-@@ -1397,15 +1397,27 @@ function reportedDropKey(params: MessageCreateParamsStreaming, path: string | un
+@@ -1426,15 +1426,27 @@ function reportedDropKey(params: MessageCreateParamsStreaming, path: string | un
  	return `path:${path}`;
  }
  
@@ -864,7 +864,7 @@ index a4ed7c77..669acda7 100644
  }
  
  /** Record server-reported input rewrites; `drop_block` re-drops the same blocks each request, so only new ones warn. */
-@@ -1415,6 +1427,7 @@ function applyReportedInputTransformations(
+@@ -1444,6 +1456,7 @@ function applyReportedInputTransformations(
  	seen: Set<string>,
  	params: MessageCreateParamsStreaming,
  	state: AnthropicProviderSessionState | undefined,
@@ -872,7 +872,7 @@ index a4ed7c77..669acda7 100644
  	replace = false,
  ): void {
  	if (value === undefined || value === null) return;
-@@ -1445,11 +1458,12 @@ function applyReportedInputTransformations(
+@@ -1474,11 +1487,12 @@ function applyReportedInputTransformations(
  		}
  		dropped.push(transformation.path);
  	}
@@ -886,7 +886,7 @@ index a4ed7c77..669acda7 100644
  		});
  	}
  }
-@@ -2219,6 +2233,14 @@ const streamAnthropicOnce = (
+@@ -2254,6 +2268,14 @@ const streamAnthropicOnce = (
  				// `params` stays the full body every retry rung and the refusal credit
  				// read; only the wire sees the thread shape, with its beta.
  				const threadRequest = threadTurn?.plan(params, sentBetaHeader);
@@ -901,7 +901,7 @@ index a4ed7c77..669acda7 100644
  				const wireParams = threadRequest?.body ?? params;
  				if (threadTurn && rawRequestDump) rawRequestDump.body = wireParams;
  				let requestHeaders = threadRequest ? withBeta(messageThreadsBeta) : perRequestHeaders;
-@@ -2398,6 +2420,7 @@ const streamAnthropicOnce = (
+@@ -2452,6 +2474,7 @@ const streamAnthropicOnce = (
  								seenInputTransformations,
  								params,
  								providerSessionState,
@@ -909,7 +909,7 @@ index a4ed7c77..669acda7 100644
  							);
  							if (startMessage?.usage) {
  								setAnthropicUsageCounts(output.usage, startMessage.usage);
-@@ -2608,6 +2631,7 @@ const streamAnthropicOnce = (
+@@ -2665,6 +2688,7 @@ const streamAnthropicOnce = (
  								seenInputTransformations,
  								params,
  								providerSessionState,
@@ -917,7 +917,7 @@ index a4ed7c77..669acda7 100644
  								true,
  							);
  							const rawStopReason = delta?.stop_reason;
-@@ -3042,6 +3066,25 @@ const streamAnthropicOnce = (
+@@ -3106,6 +3130,25 @@ const streamAnthropicOnce = (
  					!retained.some(block => block.type === "fallback");
  				const messageId = output.responseId;
  				const message = continuable && messageId ? replayResponse?.(withRetained(retained)) : undefined;
