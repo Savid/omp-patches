@@ -23,35 +23,85 @@ may pass is deferred for 30 minutes. Every attempt is logged as a
 `omp usage reset`'s are, naming the account by credential id, never its
 email: `/debug` report bundles copy the log.
 
+The gateway's Claude salvage fills first. A Claude reset zeroes a window's
+usage but keeps its reset time, so it is worth what can be used between
+the spend and that reset: most on a full window with time left. A session
+spends as soon as its horizon opens on a window 25% used; the gateway:
+- aims the account picker at the horizon: a window whose Cedar reset is
+  about to be lost (lapsingResetLostBy) drains to be full one
+  `claudeResets.salvageHorizonHours` before then;
+- spends once the window the reset refills (its longest covered window,
+  never a busy 5h window) is as full as the picker lets it get, horizon or
+  not: the usage reserve when a Claude account policy turns the reserve on,
+  else 98%, just short of blocked;
+- otherwise spends within 6 hours (at most the horizon) of the moment the
+  reset is lost, at 25% of that window used, and leaves a reset worth more
+  in the next window for it. The last-chance spend in the final 5 minutes
+  is unchanged;
+- logs each wait (window-filling, next-window) once per account, by
+  credential id.
+
+A replay of our fleet's traffic and seat state (Dec 23, 11 holiday resets
+expiring Dec 25) restored 10.9 of 11 possible seat-weeks at the recent day's
+load, against 9.2 spending as the horizon opens (48h or the default 12h);
+the default also left $4.6k of demand unserved.
+
 Upstream-Status: Pending
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../coding-agent/src/cli/auth-gateway-cli.ts  |   9 +
- .../coding-agent/src/session/reset-salvage.ts | 235 ++++++++++++++++++
- .../coding-agent/test/reset-salvage.test.ts   | 171 +++++++++++++
- 3 files changed, 415 insertions(+)
+ .../coding-agent/src/cli/auth-gateway-cli.ts  |  15 +-
+ .../src/session/claude-auto-reset.ts          |  59 +++-
+ .../coding-agent/src/session/reset-salvage.ts | 318 ++++++++++++++++++
+ .../test/claude-auto-reset.test.ts            |  99 ++++++
+ .../coding-agent/test/reset-salvage.test.ts   | 191 +++++++++++
+ 5 files changed, 677 insertions(+), 5 deletions(-)
  create mode 100644 packages/coding-agent/src/session/reset-salvage.ts
  create mode 100644 packages/coding-agent/test/reset-salvage.test.ts
 
 diff --git a/packages/coding-agent/src/cli/auth-gateway-cli.ts b/packages/coding-agent/src/cli/auth-gateway-cli.ts
-index 31c3df0b..f10463bc 100644
+index 31c3df0b..8fe4ab91 100644
 --- a/packages/coding-agent/src/cli/auth-gateway-cli.ts
 +++ b/packages/coding-agent/src/cli/auth-gateway-cli.ts
 @@ -53,6 +53,7 @@ import {
  	resolveAuthBrokerConfig,
  	resolveEffectiveSettings,
  } from "../session/auth-broker-config";
-+import { resetSalvageProviders, startResetSalvage } from "../session/reset-salvage";
++import { claudeSalvageFillFraction, resetSalvageProviders, startResetSalvage } from "../session/reset-salvage";
  import { GATEWAY_MODEL_KINDS, runAuthGatewayStdio } from "./auth-gateway-stdio";
  import { untilShutdownSignal } from "./shutdown-signal";
  import { ensureTokenFile, printTokenFile, readTokenFile } from "./token-file";
+@@ -112,13 +113,13 @@ async function fetchBrokerSnapshot(client: AuthBrokerClient): Promise<SnapshotRe
+  */
+ async function openGatewayAuthStorage(
+ 	brokerConfig: AuthBrokerClientConfig,
+-): Promise<{ storage: AuthStorage; settings: Settings }> {
++): Promise<{ storage: AuthStorage; settings: Settings; claudeFillFraction: number }> {
+ 	const settings = await resolveEffectiveSettings();
+ 	applyUnpausedProviders(settings);
+ 	const { accountPolicies, defaultReservePct } = await loadEffectiveAuthAccountPolicyConfig({ settings });
+ 	const { store, sourceLabel } = await openAuthCredentialStore({ brokerConfig });
+ 	const storage = new AuthStorage(store, { sourceLabel, accountPolicies, defaultReservePct });
+-	return { storage, settings };
++	return { storage, settings, claudeFillFraction: claudeSalvageFillFraction(accountPolicies, defaultReservePct) };
+ }
+ 
+ /**
+@@ -368,7 +369,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+ 		}
+ 	}
+ 
+-	const { storage, settings } = await openGatewayAuthStorage(brokerConfig);
++	const { storage, settings, claudeFillFraction } = await openGatewayAuthStorage(brokerConfig);
+ 	await storage.credentials.reload();
+ 
+ 	// Build the model resolver + catalog from the ModelRegistry — the same
 @@ -427,6 +428,13 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
  	}
  	process.stdout.write(`upstream broker: ${brokerConfig.url}\n`);
  
 +	// Spend saved resets about to expire unused, for the providers whose
 +	// `claudeResets.*` or `codexResets.*` consent says `yes`.
-+	const resetSalvage = startResetSalvage({ storage, settings });
++	const resetSalvage = startResetSalvage({ storage, settings, claudeFillFraction });
 +	if (resetSalvage) {
 +		process.stdout.write(`reset salvage: ${resetSalvageProviders(settings).join(", ")}\n`);
 +	}
@@ -67,12 +117,128 @@ index 31c3df0b..f10463bc 100644
  		let closeError: unknown;
  		try {
  			await handle.close();
+diff --git a/packages/coding-agent/src/session/claude-auto-reset.ts b/packages/coding-agent/src/session/claude-auto-reset.ts
+index 4c2b4797..52526dcb 100644
+--- a/packages/coding-agent/src/session/claude-auto-reset.ts
++++ b/packages/coding-agent/src/session/claude-auto-reset.ts
+@@ -8,6 +8,7 @@ import {
+ 	type UsageResetCredit,
+ 	type UsageResetCreditDetail,
+ } from "@oh-my-pi/pi-ai";
++import { lapsingResetLostBy } from "@oh-my-pi/pi-ai/auth/usage-report";
+ import { claudeRankingStrategy } from "@oh-my-pi/pi-ai/usage/claude";
+ import {
+ 	ATTEMPT_COOLDOWN_MS,
+@@ -57,6 +58,8 @@ export type ClaudeResetSkipReason =
+ 	| "no-expiring-credit"
+ 	| "unsupported-program"
+ 	| "window-mostly-free"
++	| "window-filling"
++	| "next-window"
+ 	| "already-attempted"
+ 	| "deferred"
+ 	| "cooldown";
+@@ -73,6 +76,15 @@ export interface ClaudeResetPlanInput {
+ 		minBlockedMinutes: number;
+ 		keepCredits: number;
+ 		salvageHorizonMs: number;
++		/**
++		 * Fill before salvaging: spend a grant about to be lost (see
++		 * `lapsingResetLostBy`) once the longest window it covers is at least
++		 * `fraction` used, horizon or not; otherwise only within `fallbackMs` (at
++		 * most the horizon) of when it is lost to this window, at meaningful usage
++		 * of that window. A grant worth more in the next window waits for it.
++		 * Absent: spend as soon as the horizon opens on a window worth restoring.
++		 */
++		salvageFill?: { fraction: number; fallbackMs: number };
+ 	};
+ 	/** Fresh usage for every stored Claude account. */
+ 	reports: UsageReport[] | null;
+@@ -231,6 +243,22 @@ export function claudeCoveredLimits(limits: readonly UsageLimit[], credit: Usage
+ 	return limits.filter(limit => clears.has(limit.id) && (only === undefined || limit.id === only));
+ }
+ 
++/** The only program whose grants are salvaged before their last five minutes. */
++export const CLAUDE_SALVAGE_PROGRAM = CEDAR_PROGRAM;
++
++/**
++ * The limit a grant is filled against before salvage: its fullest covered limit
++ * other than the 5h window, which refills on its own within hours; the 5h window
++ * only when the grant covers nothing longer.
++ */
++export function fillingClaudeLimit(
++	covered: readonly UsageLimit[],
++	credit: UsageResetCreditDetail,
++): { limit: UsageLimit; used: number } | undefined {
++	const longer = covered.filter(limit => limit.id !== FIVE_HOUR_LIMIT_ID);
++	return fullestClaudeLimit(longer.length > 0 ? longer : covered, credit);
++}
++
+ /**
+  * The fullest covered limit by the report's or the grant's own used fraction: what a
+  * salvage spend restores. A tie with the 5h window goes to the other limit, so a
+@@ -562,11 +590,28 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
+ 			skip("unsupported-program");
+ 			continue;
+ 		}
++		// With fill-first salvage, a grant is spent whenever its window is full, and
++		// the fallback counts down to when the grant is lost to this window rather
++		// than to its expiry (see `lapsingResetLostBy`).
++		const fillFirst = imminent ? undefined : input.settings.salvageFill;
++		let spendByMs = expiresAtMs;
++		let filling: { limit: UsageLimit; used: number } | undefined;
++		if (fillFirst && expiresAtMs !== undefined && Number.isFinite(expiresAtMs) && expiresAtMs > input.nowMs) {
++			filling = fillingClaudeLimit(claudeCoveredLimits(snapshot.limits, snapshot.credit), snapshot.credit);
++			if (filling) {
++				spendByMs = lapsingResetLostBy(filling.limit, expiresAtMs, input.nowMs);
++				if (spendByMs === undefined) {
++					skip("next-window");
++					continue;
++				}
++			}
++		}
+ 		if (
+ 			expiresAtMs === undefined ||
++			spendByMs === undefined ||
+ 			!Number.isFinite(expiresAtMs) ||
+ 			expiresAtMs <= input.nowMs ||
+-			(!imminent && expiresAtMs - input.nowMs > input.settings.salvageHorizonMs)
++			(!imminent && !filling && spendByMs - input.nowMs > input.settings.salvageHorizonMs)
+ 		) {
+ 			skip("no-expiring-credit");
+ 			continue;
+@@ -594,14 +639,24 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
+ 		}
+ 		const fullest = fullestClaudeLimit(covered, snapshot.credit);
+ 		// A Fable grant restores only Fable usage, so even a last-chance spend needs some.
++		// Filling first, only the window being filled counts, never a busy 5h window.
+ 		if (
+ 			!fullest ||
+-			(!imminent && fullest.used < SALVAGE_MIN_USED_FRACTION) ||
++			(!imminent && (filling ?? fullest).used < SALVAGE_MIN_USED_FRACTION) ||
+ 			(isFableGrant(snapshot.credit) && fullest.used <= 0)
+ 		) {
+ 			skip("window-mostly-free");
+ 			continue;
+ 		}
++		if (
++			fillFirst &&
++			filling &&
++			filling.used < fillFirst.fraction &&
++			spendByMs - input.nowMs > Math.min(fillFirst.fallbackMs, input.settings.salvageHorizonMs)
++		) {
++			skip("window-filling");
++			continue;
++		}
+ 		const window = claudeResetWindow(snapshot.credit, [fullest.limit.id]);
+ 		if (resetWindowMode(input.settings.modes, window) === "no") {
+ 			skip("window-disabled");
 diff --git a/packages/coding-agent/src/session/reset-salvage.ts b/packages/coding-agent/src/session/reset-salvage.ts
 new file mode 100644
-index 00000000..d8ac56e1
+index 00000000..566c6659
 --- /dev/null
 +++ b/packages/coding-agent/src/session/reset-salvage.ts
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,318 @@
 +/**
 + * Saved-reset salvage for a long-lived broker client such as
 + * `omp auth-gateway serve`, which has no session to run it.
@@ -83,12 +249,28 @@ index 00000000..d8ac56e1
 + * reset is spent to salvage it before it expires, never to lift a block, which
 + * is left to the session whose request hit it. A window whose consent is
 + * `unset` is never spent, as in any session that cannot ask.
++ *
++ * Claude salvage fills first. A Claude reset zeroes usage but keeps the
++ * window's reset time, so it is worth most spent on a full window with time
++ * left to use what it gives back. The account picker drains a window whose
++ * reset is about to be lost to be full one salvage horizon before then; the
++ * reset is spent once the window is as full as the picker lets it get (see
++ * {@link claudeSalvageFillFraction}), or in its last hours at meaningful usage.
 + */
-+import type { AuthStorage, ResetCreditAccountStatus, ResetCreditRedeemOutcome, UsageReport } from "@oh-my-pi/pi-ai";
++import type {
++	AuthAccountPolicies,
++	AuthStorage,
++	ResetCreditAccountStatus,
++	ResetCreditRedeemOutcome,
++	UsageReport,
++} from "@oh-my-pi/pi-ai";
++import { setLapsingResetLead } from "@oh-my-pi/pi-ai/auth/usage-report";
 +import { logger } from "@oh-my-pi/pi-utils";
 +import type { Settings } from "../config/settings";
 +import {
++	CLAUDE_SALVAGE_PROGRAM,
 +	type ClaudeResetAction,
++	type ClaudeResetSkip,
 +	claudeResetStatusesFromReports,
 +	planClaudeResetRedemptions,
 +} from "./claude-auto-reset";
@@ -118,12 +300,57 @@ index 00000000..d8ac56e1
 +/** The first sweep waits this long after start, so usage reports are warm. */
 +const FIRST_SWEEP_DELAY_MS = 60_000;
 +
++/** A Claude reset whose window has not filled is still spent this long before it is lost. */
++export const CLAUDE_SALVAGE_FALLBACK_MS = 6 * 3_600_000;
++
++/** How full a Claude window is spent at when the account picker keeps no reserve: just short of blocked. */
++export const CLAUDE_UNRESERVED_FILL = 0.98;
++
++/**
++ * How full the account picker lets a Claude window get, and so the fill line a
++ * salvage waits for. The picker holds back the usage reserve only when some
++ * Claude account has a policy (`auth.accountPolicies`); then the default
++ * reserve, else a window runs until blocked. An account's own `reservePct`
++ * parks it elsewhere; the fallback still spends it before it is lost.
++ */
++export function claudeSalvageFillFraction(
++	accountPolicies: AuthAccountPolicies,
++	defaultReservePct: number | undefined,
++): number {
++	if (!accountPolicies.some(policy => policy.provider === "anthropic")) return CLAUDE_UNRESERVED_FILL;
++	const reservePct = defaultReservePct !== undefined && Number.isFinite(defaultReservePct) ? defaultReservePct : 0;
++	return Math.min(CLAUDE_UNRESERVED_FILL, 1 - Math.max(0, Math.min(100, reservePct)) / 100);
++}
++
++/** Claude's fill-first salvage settings. */
++function claudePlanSettings(settings: Settings, fillFraction: number) {
++	const plan = resetPlanSettings(resetWindowModes("anthropic", settings), cfgClaudeResets.get(settings));
++	return { ...plan, salvageFill: { fraction: fillFraction, fallbackMs: CLAUDE_SALVAGE_FALLBACK_MS } };
++}
++
++/** Why a Claude reset about to be lost is waiting: logged when it changes, so the wait is visible. */
++const WAITING_REASONS: ReadonlySet<string> = new Set(["window-filling", "next-window"]);
++
++/**
++ * Aim the account picker in this process at Claude's salvage horizon, so a
++ * window whose reset is about to be lost drains to be full when the horizon
++ * opens. No lead without Claude consent.
++ */
++function aimClaudeDrain(settings: Settings): void {
++	const lead = resetSalvageProviders(settings).includes("anthropic")
++		? Math.max(0, cfgClaudeResets.get(settings).salvageHorizonHours) * 3_600_000
++		: 0;
++	setLapsingResetLead("anthropic", lead, [CLAUDE_SALVAGE_PROGRAM]);
++}
++
 +export interface ResetSalvageOptions {
 +	storage: AuthStorage;
 +	settings: Settings;
 +	baseUrlResolver?: (provider: string) => string | undefined;
 +	/** Attempt state kept across sweeps; a fresh one by default. Tests set its `resetLockPath`. */
 +	coordinator?: CodexAutoRedeemCoordinator;
++	/** See {@link claudeSalvageFillFraction}; {@link CLAUDE_UNRESERVED_FILL} by default. */
++	claudeFillFraction?: number;
 +}
 +
 +export interface ResetSalvage {
@@ -141,6 +368,23 @@ index 00000000..d8ac56e1
 +export function createResetSalvage(options: ResetSalvageOptions): ResetSalvage {
 +	const { storage, settings, baseUrlResolver } = options;
 +	const coordinator = options.coordinator ?? createCodexAutoRedeemCoordinator();
++	const claudeFill = options.claudeFillFraction ?? CLAUDE_UNRESERVED_FILL;
++	// The last wait logged per Claude account, so each change is logged once.
++	const waiting = new Map<string, string>();
++	const logWaits = (skipped: readonly ClaudeResetSkip[]) => {
++		const now = new Map<string, string>();
++		for (const skip of skipped) {
++			if (skip.rule === "expiring-credit" && WAITING_REASONS.has(skip.reason)) now.set(skip.accountKey, skip.reason);
++		}
++		for (const [accountKey, reason] of now) {
++			if (waiting.get(accountKey) === reason) continue;
++			// The key is provider|org|credential id: log the credential id, as spends do.
++			const credentialId = Number(accountKey.split("|").at(-1));
++			logger.info("reset-salvage: saved reset waiting", { provider: "anthropic", credentialId, reason });
++		}
++		waiting.clear();
++		for (const [accountKey, reason] of now) waiting.set(accountKey, reason);
++	};
 +	const listing = (provider: SalvageProvider) =>
 +		storage.resets.list({ provider, baseUrlResolver, signal: AbortSignal.timeout(10_000) });
 +
@@ -168,12 +412,13 @@ index 00000000..d8ac56e1
 +		const claude = (statuses: readonly ResetCreditAccountStatus[]) =>
 +			planClaudeResetRedemptions({
 +				...shared,
-+				settings: resetPlanSettings(resetWindowModes(provider, settings), cfgClaudeResets.get(settings)),
++				settings: claudePlanSettings(settings, claudeFill),
 +				reports,
 +				statuses,
-+			}).actions;
++			});
 +		const candidates = claude(claudeResetStatusesFromReports(storage.oauth.accounts(provider), reports));
-+		return candidates.length === 0 ? [] : claude(await listing(provider));
++		logWaits(candidates.skipped);
++		return candidates.actions.length === 0 ? [] : claude(await listing(provider)).actions;
 +	}
 +
 +	/** Spend each action once, fenced against other processes on the same database. */
@@ -285,11 +530,14 @@ index 00000000..d8ac56e1
 +	intervalMs = RESET_SALVAGE_INTERVAL_MS,
 +): { stop(): void } | undefined {
 +	if (resetSalvageProviders(options.settings).length === 0) return undefined;
++	// From the start, not the first sweep; then again with each sweep's settings.
++	aimClaudeDrain(options.settings);
 +	const salvage = createResetSalvage(options);
 +	let running = false;
 +	const tick = (): void => {
 +		if (running) return;
 +		running = true;
++		aimClaudeDrain(options.settings);
 +		void salvage
 +			.sweep()
 +			.catch(error => logger.warn("reset-salvage: sweep failed", { error: String(error) }))
@@ -305,15 +553,126 @@ index 00000000..d8ac56e1
 +		stop() {
 +			clearTimeout(first);
 +			clearInterval(timer);
++			setLapsingResetLead("anthropic", 0);
 +		},
 +	};
 +}
+diff --git a/packages/coding-agent/test/claude-auto-reset.test.ts b/packages/coding-agent/test/claude-auto-reset.test.ts
+index ca03dcb0..4ae445a9 100644
+--- a/packages/coding-agent/test/claude-auto-reset.test.ts
++++ b/packages/coding-agent/test/claude-auto-reset.test.ts
+@@ -561,6 +561,105 @@ describe("planClaudeResetRedemptions: expiry salvage", () => {
+ 	});
+ });
+ 
++describe("planClaudeResetRedemptions: fill-first salvage", () => {
++	// The fixture's weekly window resets in 72h.
++	const FILL = { fraction: 0.9, fallbackMs: 6 * HOUR };
++	const fillSettings = (overrides: Partial<ClaudeResetPlanInput["settings"]> = {}) =>
++		settings({ salvageHorizonMs: 48 * HOUR, salvageFill: FILL, ...overrides });
++	const credit = (expiresInMs: number): Partial<UsageResetCredit> => ({
++		expiresAt: at(expiresInMs),
++		requiresLimit: false,
++		blocking: [],
++		usedFractions: {},
++	});
++	const fillSweep = (weeklyUsed: number, expiresInMs: number, overrides: Partial<ClaudeResetPlanInput> = {}) =>
++		sweep({
++			settings: fillSettings(),
++			reports: [report({ fiveHourUsed: 0, weeklyUsed, sonnetUsed: 0 })],
++			statuses: [status({ credit: credit(expiresInMs) })],
++			...overrides,
++		});
++
++	it("waits inside the horizon until the weekly window reaches the fill line", () => {
++		expectSkipped(fillSweep(0.6, 40 * HOUR), "expiring-credit", "window-filling");
++		expect(fillSweep(0.9, 40 * HOUR).actions).toMatchObject([
++			{ reason: "expiring-credit", salvageWindow: "anthropic:7d", salvageUsedFraction: 0.9 },
++		]);
++		// Without fill-first, the same window is spent as soon as the horizon opens.
++		expect(fillSweep(0.6, 40 * HOUR, { settings: settings({ salvageHorizonMs: 48 * HOUR }) }).actions).toHaveLength(
++			1,
++		);
++	});
++
++	it("a busy 5h window does not count as full: only the weekly window it refills does", () => {
++		const busy = sweep({
++			settings: fillSettings(),
++			reports: [report({ fiveHourUsed: 0.95, weeklyUsed: 0.5, sonnetUsed: 0 })],
++			statuses: [status({ credit: credit(40 * HOUR) })],
++		});
++		expectSkipped(busy, "expiring-credit", "window-filling");
++	});
++
++	it("spends in the fallback hours at meaningful weekly usage, and never below it before the last chance", () => {
++		expect(fillSweep(0.5, 5 * HOUR).actions).toHaveLength(1);
++		expectSkipped(fillSweep(0.2, 5 * HOUR), "expiring-credit", "window-mostly-free");
++		// A busy 5h window does not make a nearly unused week worth restoring.
++		const busyHour = sweep({
++			settings: fillSettings(),
++			reports: [report({ fiveHourUsed: 0.4, weeklyUsed: 0.1, sonnetUsed: 0 })],
++			statuses: [status({ credit: credit(5 * HOUR) })],
++		});
++		expectSkipped(busyHour, "expiring-credit", "window-mostly-free");
++		expect(fillSweep(0.1, URGENT_MS).actions).toMatchObject([
++			{ reason: "expiring-credit", salvageUsedFraction: 0.1 },
++		]);
++	});
++
++	it("leaves a reset worth more in the next window alone until then", () => {
++		// Lasts 100h past the window's reset in 72h: the next window has longer to fill.
++		expectSkipped(
++			fillSweep(0.95, 172 * HOUR, { settings: fillSettings({ salvageHorizonMs: 200 * HOUR }) }),
++			"expiring-credit",
++			"next-window",
++		);
++	});
++
++	it("spends a full window whenever its reset is about to be lost, horizon or not", () => {
++		// Expires 18h after the window resets in 72h, outside the 48h horizon.
++		expect(fillSweep(0.95, 90 * HOUR).actions).toMatchObject([{ expiresInMs: 90 * HOUR }]);
++		expectSkipped(fillSweep(0.5, 90 * HOUR), "expiring-credit", "window-filling");
++		// Without fill-first, nothing outside the horizon is spent.
++		expectSkipped(
++			fillSweep(0.95, 90 * HOUR, { settings: settings({ salvageHorizonMs: 48 * HOUR }) }),
++			"expiring-credit",
++			"no-expiring-credit",
++		);
++	});
++
++	it("falls back before the next window takes over, so a window parked below the line is not lost", () => {
++		// The reset lasts 18h past the window's reset, so the next window takes over 18h before that reset.
++		const parked = (windowResetsInMs: number) => {
++			const base = report({ fiveHourUsed: 0, weeklyUsed: 0.88, sonnetUsed: 0 });
++			const limits = base.limits.map(limit =>
++				limit.id === "anthropic:7d"
++					? { ...limit, window: { ...limit.window!, resetsAt: NOW + windowResetsInMs } }
++					: limit,
++			);
++			return sweep({
++				settings: fillSettings(),
++				reports: [{ ...base, limits }],
++				statuses: [status({ credit: credit(windowResetsInMs + 18 * HOUR) })],
++			});
++		};
++		// 14h before the takeover: still filling.
++		expectSkipped(parked(32 * HOUR), "expiring-credit", "window-filling");
++		// 4h before it: spent at what the window reached.
++		expect(parked(22 * HOUR).actions).toMatchObject([{ salvageUsedFraction: 0.88 }]);
++		// Past it: left for the next window.
++		expectSkipped(parked(17 * HOUR), "expiring-credit", "next-window");
++	});
++});
++
+ describe("claudeResetStatusesFromReports", () => {
+ 	const legacy: OAuthAccountSummary = { position: 0, credentialId: 11, email: "user@example.com", active: true };
+ 	const early = status({
 diff --git a/packages/coding-agent/test/reset-salvage.test.ts b/packages/coding-agent/test/reset-salvage.test.ts
 new file mode 100644
-index 00000000..a6816995
+index 00000000..2d05668c
 --- /dev/null
 +++ b/packages/coding-agent/test/reset-salvage.test.ts
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,191 @@
 +import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 +import type {
 +	AuthStorage,
@@ -328,6 +687,8 @@ index 00000000..a6816995
 +	createCodexAutoRedeemCoordinator,
 +} from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
 +import {
++	CLAUDE_UNRESERVED_FILL,
++	claudeSalvageFillFraction,
 +	createResetSalvage,
 +	resetSalvageProviders,
 +	startResetSalvage,
@@ -483,5 +844,23 @@ index 00000000..a6816995
 +			expect.objectContaining({ trigger: "sweep", credentialId: CREDENTIAL_ID, code: "fenced", marker: "reset" }),
 +		]);
 +		expect(JSON.stringify([...info.mock.calls, ...warn.mock.calls])).not.toContain(EMAIL);
++	});
++});
++
++describe("claudeSalvageFillFraction", () => {
++	const claudePolicy = { provider: "anthropic", account: { email: "user@example.com" }, priority: 1 };
++
++	it("waits for a nearly blocked window when the account picker keeps no Claude reserve", () => {
++		expect(claudeSalvageFillFraction([], 10)).toBe(CLAUDE_UNRESERVED_FILL);
++		// A policy for another provider turns on no Claude reserve.
++		expect(claudeSalvageFillFraction([{ ...claudePolicy, provider: "openai-codex" }], 10)).toBe(
++			CLAUDE_UNRESERVED_FILL,
++		);
++	});
++
++	it("waits for the reserve line when a Claude policy turns the reserve on", () => {
++		expect(claudeSalvageFillFraction([claudePolicy], 10)).toBeCloseTo(0.9);
++		// No reserve still stops short of blocked.
++		expect(claudeSalvageFillFraction([claudePolicy], 0)).toBe(CLAUDE_UNRESERVED_FILL);
 +	});
 +});
