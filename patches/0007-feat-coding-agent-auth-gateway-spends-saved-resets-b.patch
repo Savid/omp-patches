@@ -57,11 +57,11 @@ Upstream-Status: Pending
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../coding-agent/src/cli/auth-gateway-cli.ts  |  15 +-
- .../src/session/claude-auto-reset.ts          |  59 +++-
+ .../src/session/claude-auto-reset.ts          |  68 +++-
  .../coding-agent/src/session/reset-salvage.ts | 328 ++++++++++++++++++
- .../test/claude-auto-reset.test.ts            |  99 ++++++
+ .../test/claude-auto-reset.test.ts            | 111 ++++++
  .../coding-agent/test/reset-salvage.test.ts   | 282 +++++++++++++++
- 5 files changed, 778 insertions(+), 5 deletions(-)
+ 5 files changed, 798 insertions(+), 6 deletions(-)
  create mode 100644 packages/coding-agent/src/session/reset-salvage.ts
  create mode 100644 packages/coding-agent/test/reset-salvage.test.ts
 
@@ -125,7 +125,7 @@ index 31c3df0b..8fe4ab91 100644
  		try {
  			await handle.close();
 diff --git a/packages/coding-agent/src/session/claude-auto-reset.ts b/packages/coding-agent/src/session/claude-auto-reset.ts
-index 6f32be56..d5eff482 100644
+index 6f32be56..06786b70 100644
 --- a/packages/coding-agent/src/session/claude-auto-reset.ts
 +++ b/packages/coding-agent/src/session/claude-auto-reset.ts
 @@ -9,6 +9,7 @@ import {
@@ -136,7 +136,15 @@ index 6f32be56..d5eff482 100644
  import { claudeRankingStrategy } from "@oh-my-pi/pi-ai/usage/claude";
  import {
  	ATTEMPT_COOLDOWN_MS,
-@@ -58,6 +59,8 @@ export type ClaudeResetSkipReason =
+@@ -28,6 +29,7 @@ const CEDAR_PROGRAM = "cedar_ember";
+ const FIVE_HOUR_LIMIT_ID = "anthropic:5h";
+ const FABLE_LIMIT_ID = "anthropic:7d:fable";
+ const WEEKLY_LIMIT_ID = "anthropic:7d";
++const EXTRA_USAGE_LIMIT_ID = "anthropic:extra";
+ const MAX_PLAUSIBLE_FIVE_HOUR_MS = 6 * 3_600_000;
+ const MAX_PLAUSIBLE_WEEKLY_MS = 8 * 24 * 3_600_000;
+ 
+@@ -58,6 +60,8 @@ export type ClaudeResetSkipReason =
  	| "no-expiring-credit"
  	| "unsupported-program"
  	| "window-mostly-free"
@@ -145,7 +153,7 @@ index 6f32be56..d5eff482 100644
  	| "already-attempted"
  	| "deferred"
  	| "cooldown"
-@@ -75,6 +78,15 @@ export interface ClaudeResetPlanInput {
+@@ -75,6 +79,15 @@ export interface ClaudeResetPlanInput {
  		minBlockedMinutes: number;
  		keepCredits: number;
  		salvageHorizonMs: number;
@@ -161,7 +169,7 @@ index 6f32be56..d5eff482 100644
  	};
  	/** Fresh usage for every stored Claude account. */
  	reports: UsageReport[] | null;
-@@ -257,6 +269,22 @@ export function claudeCoveredLimits(limits: readonly UsageLimit[], credit: Usage
+@@ -257,6 +270,22 @@ export function claudeCoveredLimits(limits: readonly UsageLimit[], credit: Usage
  	return limits.filter(limit => clears.has(limit.id) && (only === undefined || limit.id === only));
  }
  
@@ -184,7 +192,7 @@ index 6f32be56..d5eff482 100644
  /**
   * The fullest covered limit by the report's or the grant's own used fraction: what a
   * salvage spend restores. A tie with the 5h window goes to the other limit, so a
-@@ -647,11 +675,28 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
+@@ -647,11 +676,28 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
  			skip("unsupported-program");
  			continue;
  		}
@@ -214,7 +222,23 @@ index 6f32be56..d5eff482 100644
  		) {
  			skip("no-expiring-credit");
  			continue;
-@@ -679,14 +724,24 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
+@@ -662,8 +708,14 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
+ 			skip("unsupported-window");
+ 			continue;
+ 		}
++		// Spent extra usage is a budget, not a window: it does not keep the week from serving.
+ 		const exhausted = [
+-			...new Set([...snapshot.limits.filter(isExhausted).map(limit => limit.id), ...serverBlockers]),
++			...new Set([
++				...snapshot.limits
++					.filter(limit => isExhausted(limit) && limit.id !== EXTRA_USAGE_LIMIT_ID)
++					.map(limit => limit.id),
++				...serverBlockers,
++			]),
+ 		];
+ 		if (
+ 			exhausted.some(id => !clears.has(id)) ||
+@@ -679,14 +731,24 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
  		}
  		const fullest = fullestClaudeLimit(covered, snapshot.credit);
  		// A Fable grant restores only Fable usage, so even a last-chance spend needs some.
@@ -575,10 +599,10 @@ index 00000000..14cb0912
 +	};
 +}
 diff --git a/packages/coding-agent/test/claude-auto-reset.test.ts b/packages/coding-agent/test/claude-auto-reset.test.ts
-index d29e7a99..067a393e 100644
+index d29e7a99..2232d433 100644
 --- a/packages/coding-agent/test/claude-auto-reset.test.ts
 +++ b/packages/coding-agent/test/claude-auto-reset.test.ts
-@@ -681,6 +681,105 @@ describe("planClaudeResetRedemptions: expiry salvage", () => {
+@@ -681,6 +681,117 @@ describe("planClaudeResetRedemptions: expiry salvage", () => {
  	});
  });
  
@@ -610,6 +634,18 @@ index d29e7a99..067a393e 100644
 +		expect(fillSweep(0.6, 40 * HOUR, { settings: settings({ salvageHorizonMs: 48 * HOUR }) }).actions).toHaveLength(
 +			1,
 +		);
++	});
++
++	it("spends for a full week whose extra usage budget is spent too", () => {
++		const full = report({ fiveHourUsed: 0, weeklyUsed: 1, sonnetUsed: 0 });
++		full.limits.push({
++			id: "anthropic:extra",
++			label: "Extra usage",
++			scope: { provider: "anthropic" },
++			amount: { usedFraction: 1, unit: "usd" },
++			status: "exhausted",
++		});
++		expect(fillSweep(1, 40 * HOUR, { reports: [full] }).actions).toHaveLength(1);
 +	});
 +
 +	it("a busy 5h window does not count as full: only the weekly window it refills does", () => {
