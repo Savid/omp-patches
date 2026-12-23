@@ -5,15 +5,27 @@ Subject: [PATCH] feat(ai): drain accounts whose saved reset is about to lapse
 
 The account picker ranks siblings by required drain: the share of a window
 left unused divided by the hours until it resets, so quota about to go to
-waste is used first. A saved reset (Claude, Codex) that expires before the
-window it clears resets on its own is lost unless spent in this window, and
-it gives back what the window has used when it is spent: worth the most
-with the window full.
+waste is used first. A saved reset (Claude, Codex) gives back what a window
+has used when it is spent, so it is worth the most spent with the window
+full. A Claude reset zeroes the usage but keeps the window's reset time (the
+redemptions in our usage history and Anthropic's help center agree), so what
+it gives back can only be used until then.
 
-So when an account holds a usable saved reset that lapses before a window
-resets, the reset's expiry, not the window's reset, is that window's
-deadline. The account's drain rises and the gateway sends it work first,
-filling the window by the time the reset is spent (see the salvage sweep).
+So when an account holds a usable saved reset about to be lost to a window,
+that moment, not the window's reset, is the window's deadline, and the
+account's drain rises so the gateway sends it work first. A reset that
+expires before the window resets is lost at its expiry. One that outlasts the
+window is worth spending in it only while more of the window is left than the
+next window would have before the reset expires: it is lost to this window
+when the two are equal (2R - E), and after that waits for the next window
+(lapsingResetLostBy, which the gateway's salvage planner shares). A report
+whose window reset has already passed waits for a fresh one.
+
+A process that spends resets can set a fill lead per provider and reset
+program (setLapsingResetLead): those resets' windows are then due that long
+before the reset is lost, so they fill before the spend rather than at the
+last moment. A deadline already past is the most urgent drain.
+
 A reset that names the limits it clears counts only for those; one that
 names none counts for every window; one the provider says cannot be spent
 never counts.
@@ -21,10 +33,10 @@ never counts.
 Upstream-Status: Pending
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- packages/ai/src/auth/select.ts                | 33 ++++++-
- packages/ai/src/auth/usage-report.ts          | 40 ++++++++-
- .../ai/test/auth-lapsing-reset-drain.test.ts  | 87 +++++++++++++++++++
- 3 files changed, 155 insertions(+), 5 deletions(-)
+ packages/ai/src/auth/select.ts                |  33 ++++-
+ packages/ai/src/auth/usage-report.ts          |  83 ++++++++++-
+ .../ai/test/auth-lapsing-reset-drain.test.ts  | 140 ++++++++++++++++++
+ 3 files changed, 251 insertions(+), 5 deletions(-)
  create mode 100644 packages/ai/test/auth-lapsing-reset-drain.test.ts
 
 diff --git a/packages/ai/src/auth/select.ts b/packages/ai/src/auth/select.ts
@@ -89,20 +101,61 @@ index 4bf51c2b..f6ec6bc9 100644
  			});
  		}
 diff --git a/packages/ai/src/auth/usage-report.ts b/packages/ai/src/auth/usage-report.ts
-index 300e9397..cb765e20 100644
+index 300e9397..9832954e 100644
 --- a/packages/ai/src/auth/usage-report.ts
 +++ b/packages/ai/src/auth/usage-report.ts
-@@ -363,6 +363,34 @@ export function remainingUsageFraction(
+@@ -363,6 +363,77 @@ export function remainingUsageFraction(
  	return usedFractions.length === 0 ? undefined : Math.max(0, 1 - Math.max(...usedFractions));
  }
  
 +/**
-+ * When a saved reset that would give `limit` back expires unspent before the
-+ * window resets on its own. The reset is worth the most spent with the window
-+ * full, so the window's headroom is due by the reset's expiry rather than by
-+ * the window's reset. A reset that names the limits it clears counts only for
-+ * those; one that names none counts for every window. A reset the provider
-+ * says cannot be spent never counts. Undefined when no reset lapses first.
++ * Per provider, how long before a saved reset is lost its window should be
++ * full, and the reset programs that lead is for. The process that spends
++ * resets sets it to its salvage horizon, so the window fills before the spend
++ * is due rather than at the last moment.
++ */
++const lapsingResetLeads = new Map<string, { leadMs: number; programs: ReadonlySet<string> }>();
++
++/**
++ * Set (or, with 0, clear) the fill lead for `provider`'s saved resets of the
++ * given programs: the ones the setting process spends before they are lost.
++ */
++export function setLapsingResetLead(provider: string, leadMs: number, programs: readonly string[] = []): void {
++	if (Number.isFinite(leadMs) && leadMs > 0 && programs.length > 0) {
++		lapsingResetLeads.set(provider, { leadMs, programs: new Set(programs) });
++	} else {
++		lapsingResetLeads.delete(provider);
++	}
++}
++
++/**
++ * When a saved reset expiring at `expiresAtMs` stops being worth spending in
++ * `limit`'s current window; undefined when it is worth more in the next one.
++ *
++ * A Claude reset zeroes a window's usage but keeps the window's reset time, so
++ * what it gives back can only be used until then. A reset that expires first is
++ * lost at its expiry. One that outlasts the window is worth spending here only
++ * while more of this window is left than the next window would have before the
++ * reset expires, so it is lost to this window when the two are equal: as long
++ * before the window's reset as the reset outlasts it. A window whose reset time
++ * has already passed is a report about to be refreshed, so nothing is spent on
++ * it until then.
++ */
++export function lapsingResetLostBy(limit: UsageLimit, expiresAtMs: number, nowMs: number): number | undefined {
++	const resetAt = windowResetAt(limit.window);
++	if (resetAt === undefined || expiresAtMs < resetAt) return expiresAtMs;
++	const switchAt = 2 * resetAt - expiresAtMs;
++	return nowMs <= switchAt ? switchAt : undefined;
++}
++
++/**
++ * When `limit`'s headroom is due because a saved reset that gives it back is
++ * about to be lost (see {@link lapsingResetLostBy}): that moment less the
++ * fill lead for its program. The reset is worth the most spent with the window
++ * full, so the window drains toward this deadline rather than its own reset. A reset
++ * that names the limits it clears counts only for those; one that names none
++ * counts for every window. A reset the provider says cannot be spent never
++ * counts. Undefined when no reset is lost in this window.
 + */
 +export function lapsingResetDeadline(
 +	report: UsageReport | null | undefined,
@@ -111,15 +164,17 @@ index 300e9397..cb765e20 100644
 +): number | undefined {
 +	const credits = report?.resetCredits?.credits;
 +	if (!credits || !limit) return undefined;
-+	const resetAt = windowResetAt(limit.window);
++	const lead = lapsingResetLeads.get(report.provider);
 +	let deadline: number | undefined;
 +	for (const credit of credits) {
 +		if (credit.usable === false || !credit.expiresAt) continue;
 +		if (credit.clears && credit.clears.length > 0 && !credit.clears.includes(limit.id)) continue;
 +		const expiresAt = Date.parse(credit.expiresAt);
 +		if (!Number.isFinite(expiresAt) || expiresAt <= nowMs) continue;
-+		if (resetAt !== undefined && expiresAt >= resetAt) continue;
-+		deadline = deadline === undefined ? expiresAt : Math.min(deadline, expiresAt);
++		const lostBy = lapsingResetLostBy(limit, expiresAt, nowMs);
++		if (lostBy === undefined) continue;
++		const due = lead && credit.program && lead.programs.has(credit.program) ? lostBy - lead.leadMs : lostBy;
++		deadline = deadline === undefined ? due : Math.min(deadline, due);
 +	}
 +	return deadline;
 +}
@@ -127,7 +182,7 @@ index 300e9397..cb765e20 100644
  /**
   * Computes the required drain rate: `headroomFraction / remainingHours` —
   * how fast the window's remaining quota must be consumed to fully use it
-@@ -370,8 +398,15 @@ export function remainingUsageFraction(
+@@ -370,8 +441,15 @@ export function remainingUsageFraction(
   * unused = ranked first, so selection chases quota that is about to be
   * wasted ("use it or lose it"). Without a reset clock, the full window
   * duration is assumed to remain so clocked and clockless scores stay comparable.
@@ -144,7 +199,7 @@ index 300e9397..cb765e20 100644
  	const headroom = 1 - normalizeUsageFraction(limit);
  	if (headroom <= 0) return 0;
  	const resetAt = windowResetAt(limit?.window);
-@@ -380,6 +415,9 @@ export function windowRequiredDrain(limit: UsageLimit | undefined, nowMs: number
+@@ -380,6 +458,9 @@ export function windowRequiredDrain(limit: UsageLimit | undefined, nowMs: number
  	if (Number.isFinite(durationMs) && durationMs > 0) {
  		remainingMs = Math.min(remainingMs, durationMs);
  	}
@@ -156,12 +211,17 @@ index 300e9397..cb765e20 100644
  	const remainingHours = Math.max(remainingMs, 60_000) / (60 * 60 * 1000);
 diff --git a/packages/ai/test/auth-lapsing-reset-drain.test.ts b/packages/ai/test/auth-lapsing-reset-drain.test.ts
 new file mode 100644
-index 00000000..a2a6fbef
+index 00000000..77f2c036
 --- /dev/null
 +++ b/packages/ai/test/auth-lapsing-reset-drain.test.ts
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,140 @@
 +import { describe, expect, test } from "bun:test";
-+import { lapsingResetDeadline, windowRequiredDrain } from "../src/auth/usage-report";
++import {
++	lapsingResetDeadline,
++	lapsingResetLostBy,
++	setLapsingResetLead,
++	windowRequiredDrain,
++} from "../src/auth/usage-report";
 +import type { UsageLimit, UsageReport, UsageResetCreditDetail } from "../src/usage";
 +
 +const HOUR = 3_600_000;
@@ -202,9 +262,10 @@ index 00000000..a2a6fbef
 +		expect(lapsingResetDeadline(report(limit, [expiringIn(3 * DAY), expiringIn(DAY)]), limit, NOW)).toBe(NOW + DAY);
 +	});
 +
-+	test("ignores resets that outlive the window, cannot be spent, have expired or clear other limits", () => {
++	test("ignores resets worth more in the next window, cannot be spent, have expired or clear other limits", () => {
 +		const limit = weekly(0.4, 5 * DAY);
-+		expect(lapsingResetDeadline(report(limit, [expiringIn(6 * DAY)]), limit, NOW)).toBeUndefined();
++		// Outlives this window by 7 days, so the next window has longer to fill than this one has left.
++		expect(lapsingResetDeadline(report(limit, [expiringIn(12 * DAY)]), limit, NOW)).toBeUndefined();
 +		expect(lapsingResetDeadline(report(limit, [expiringIn(DAY, { usable: false })]), limit, NOW)).toBeUndefined();
 +		expect(lapsingResetDeadline(report(limit, [expiringIn(-HOUR)]), limit, NOW)).toBeUndefined();
 +		expect(
@@ -222,11 +283,58 @@ index 00000000..a2a6fbef
 +		).toBe(NOW + DAY);
 +	});
 +
++	test("a reset that outlives the window by less than the window has left is due when the next window takes over", () => {
++		// The window resets in 2 days and the reset lasts 1 day past it: this window is the target for 1 more day.
++		const limit = weekly(0.9, 2 * DAY);
++		expect(lapsingResetDeadline(report(limit, [expiringIn(3 * DAY)]), limit, NOW)).toBe(NOW + DAY);
++	});
++
++	test("the fill lead moves the deadline earlier, even into the past, for its own provider and programs", () => {
++		const limit = weekly(0.4, 5 * DAY);
++		const lapsing = report(limit, [expiringIn(2 * DAY, { program: "cedar_ember" })]);
++		try {
++			setLapsingResetLead("anthropic", 2 * DAY, ["cedar_ember"]);
++			expect(lapsingResetDeadline(lapsing, limit, NOW)).toBe(NOW);
++			setLapsingResetLead("anthropic", 3 * DAY, ["cedar_ember"]);
++			expect(lapsingResetDeadline(lapsing, limit, NOW)).toBe(NOW - DAY);
++			// A program the spender does not salvage early drains toward the reset itself.
++			const juniper = report(limit, [expiringIn(2 * DAY, { program: "juniper_tide" })]);
++			expect(lapsingResetDeadline(juniper, limit, NOW)).toBe(NOW + 2 * DAY);
++			// Another provider's lead does not apply.
++			setLapsingResetLead("anthropic", 0);
++			setLapsingResetLead("openai-codex", DAY, ["cedar_ember"]);
++			expect(lapsingResetDeadline(lapsing, limit, NOW)).toBe(NOW + 2 * DAY);
++		} finally {
++			setLapsingResetLead("anthropic", 0);
++			setLapsingResetLead("openai-codex", 0);
++		}
++		// A deadline already past is the most urgent drain, not a negative one.
++		expect(windowRequiredDrain(limit, NOW, 7 * DAY, NOW - DAY)).toBeCloseTo(0.6 * 60);
++	});
++
 +	test("has nothing to say without a report, credits or limit", () => {
 +		const limit = weekly(0.4, 5 * DAY);
 +		expect(lapsingResetDeadline(null, limit, NOW)).toBeUndefined();
 +		expect(lapsingResetDeadline({ ...report(limit, []), resetCredits: undefined }, limit, NOW)).toBeUndefined();
 +		expect(lapsingResetDeadline(report(limit, [expiringIn(DAY)]), undefined, NOW)).toBeUndefined();
++	});
++});
++
++describe("lapsingResetLostBy", () => {
++	test("picks the window with more time to use what the reset gives back", () => {
++		// Expires before the window resets: lost at expiry.
++		expect(lapsingResetLostBy(weekly(0.5, 5 * DAY), NOW + 2 * DAY, NOW)).toBe(NOW + 2 * DAY);
++		// The window resets in 40h and the reset lasts 16h past it: this window has longer
++		// until 16h before its reset, when the next window takes over.
++		expect(lapsingResetLostBy(weekly(0.9, 40 * HOUR), NOW + 56 * HOUR, NOW)).toBe(NOW + 24 * HOUR);
++		expect(lapsingResetLostBy(weekly(0.9, 40 * HOUR), NOW + 56 * HOUR, NOW + 25 * HOUR)).toBeUndefined();
++		// A report whose window reset has already passed waits for a fresh one.
++		expect(lapsingResetLostBy(weekly(0.9, -HOUR), NOW + 40 * HOUR, NOW)).toBeUndefined();
++		// The window resets in 2h and the reset lasts 54h past it: the next window has longer.
++		expect(lapsingResetLostBy(weekly(1, 2 * HOUR), NOW + 56 * HOUR, NOW)).toBeUndefined();
++		// No reset clock: treated as lapsing at expiry.
++		const clockless = { ...weekly(0.5, DAY), window: undefined } as UsageLimit;
++		expect(lapsingResetLostBy(clockless, NOW + DAY, NOW)).toBe(NOW + DAY);
 +	});
 +});
 +
