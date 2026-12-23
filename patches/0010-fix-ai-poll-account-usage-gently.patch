@@ -3,94 +3,367 @@ From: Andrew Davis <1709934+Savid@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 10:40:56 +1000
 Subject: [PATCH] fix(ai): poll account usage gently
 
-Refreshing one Claude account's usage also asked for its saved resets each
-time: Anthropic's plain usage answer leaves the reset programs null, so every
-five-minute refresh sent one or two more requests per account. And a poll that
-found a whole pool stale refreshed every account at once, against an endpoint
-that rate-limits by IP.
+Refreshing one Claude account's usage sent up to five requests every five
+minutes: usage, saved resets (one or two, as the plain usage answer leaves
+the reset programs null), the profile and the fast-mode check. A poll that
+found a whole pool stale also refreshed every account at once, against
+endpoints that rate-limit by IP.
 
-- A report reuses the saved resets it last read for up to an hour. It reads
-  them again when the account reaches or leaves a limit, which can change what
-  is usable, when a reset expires, and after a spend. A redeem still checks the
-  live offer first. A reused read drops the grants' used fractions, which
-  describe the moment they were read.
-- A poll refreshes three accounts of a provider at a time. When one is refused
-  with a 429, the accounts still queued see the hold and do not ask. Account
-  selection reads the last known usage and never waits for the queue.
+What is read:
+- Saved resets, plan and fast mode are read about hourly. Resets are read
+  again when the account reaches or leaves a limit, spends one, comes off a
+  cooldown or has one expire. In a reset's last two hours they are read every
+  15 minutes, or every poll until it is usable, so one that becomes usable late
+  is not missed. A failed read waits 15 minutes. A redeem still checks the live
+  offer first.
+- An account whose windows have not moved since its last poll is polled about
+  every 15 minutes, or just after its next window reset. One in use keeps the
+  five-minute interval, and so does one with a reset about to expire. The
+  gateway's fill-first salvage accepts a report that old: a window only fills
+  until it resets.
+- The broker never sees the usage in response headers, so it can take a busy
+  account for an idle one. The auth gateway, which ignored those headers, now
+  reads them on every chat answer, and they stand, limit by limit, until the
+  broker's report is newer, instead of for 15 seconds.
+
+When it is read:
+- A background poll refreshes two accounts of a provider at a time, starting
+  them at least half a second apart; the slower timers are jittered, so
+  accounts drift apart.
+- A 429 on a usage or reset read holds every account of the provider, and
+  queued ones do not ask. A reset read's hold lasts at most five minutes. The account probed longest ago goes first, so one that
+  keeps being refused cannot starve the rest.
+
+Account selection reads the last known usage and never waits for the queue.
 
 Upstream-Status: Pending
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- packages/ai/src/auth/usage.ts                 | 25 ++++--
- packages/ai/src/usage/claude.ts               | 77 +++++++++++++----
- .../ai/test/auth-storage-usage-cache.test.ts  | 83 ++++++++++++++++++-
- 3 files changed, 163 insertions(+), 22 deletions(-)
+ packages/ai/src/auth-broker/remote-store.ts   |  58 ++++-
+ packages/ai/src/auth-gateway/server.ts        |   9 +
+ packages/ai/src/auth/usage-cache.ts           |   8 +-
+ packages/ai/src/auth/usage.ts                 |  77 +++++--
+ packages/ai/src/usage/claude.ts               | 188 +++++++++++++--
+ packages/ai/test/auth-gateway-usage.test.ts   |  60 +++++
+ .../ai/test/auth-storage-usage-cache.test.ts  | 215 +++++++++++++++++-
+ packages/ai/test/remote-auth-store.test.ts    |  35 +++
+ .../src/session/claude-auto-reset.ts          |   8 +-
+ .../test/claude-auto-reset.test.ts            |   9 +
+ 10 files changed, 614 insertions(+), 53 deletions(-)
 
+diff --git a/packages/ai/src/auth-broker/remote-store.ts b/packages/ai/src/auth-broker/remote-store.ts
+index f51da474..bb4c1a1f 100644
+--- a/packages/ai/src/auth-broker/remote-store.ts
++++ b/packages/ai/src/auth-broker/remote-store.ts
+@@ -122,6 +122,12 @@ function isCredentialInAccountPool(
+  * one broker call instead of N.
+  */
+ const USAGE_CACHE_TTL_MS = 15_000;
++/**
++ * How long usage read from response headers outlives the broker's older report.
++ * The broker never sees those headers, and polls an account it believes idle
++ * only every 15 to 20 minutes.
++ */
++const USAGE_OVERLAY_TTL_MS = 30 * 60_000;
+ const CREDENTIAL_BLOCK_RECONCILE_DELAY_MS = 5 * 60_000;
+ const WAIT_THRESHOLD_MS = 1_000;
+ const MAX_WAIT_MS = 5_000;
+@@ -282,6 +288,27 @@ function mergeUsageReports(base: UsageReport, overlay: UsageReport): UsageReport
+ 	};
+ }
+ 
++/** Usage one account's response headers reported, and when each limit was last seen. */
++interface UsageOverlay {
++	report: UsageReport;
++	seenAt: Map<string, number>;
++}
++
++/**
++ * The part of `overlay` newer than the broker's `base` report: limits seen
++ * since it, whose window has not ended.
++ */
++function newerOverlay(base: UsageReport, overlay: UsageOverlay, nowMs: number): UsageReport | undefined {
++	const limits = overlay.report.limits.filter(limit => {
++		const seenAt = overlay.seenAt.get(limit.id) ?? 0;
++		if (nowMs - seenAt < USAGE_CACHE_TTL_MS) return true;
++		return seenAt > base.fetchedAt && (limit.window?.resetsAt ?? Number.POSITIVE_INFINITY) > nowMs;
++	});
++	if (limits.length === 0) return undefined;
++	const fetchedAt = Math.max(...limits.map(limit => overlay.seenAt.get(limit.id) ?? 0));
++	return { ...overlay.report, limits, fetchedAt };
++}
++
+ export interface RemoteAuthCredentialStoreOptions {
+ 	client: AuthBrokerClient;
+ 	/**
+@@ -343,7 +370,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
+ 	#credentialRevision = 0;
+ 	/** Revision last reported as "seen" by {@link pollExternalChanges}; seeded from the initial snapshot. */
+ 	#acknowledgedRevision = 0;
+-	#usageOverlays: Map<string, UsageReport> = new Map();
++	#usageOverlays: Map<string, UsageOverlay> = new Map();
+ 	#backgroundAbort = new AbortController();
+ 	readonly #backgroundIdleMs: number;
+ 	/** Last foreground store use; background sync parks `#backgroundIdleMs` after this. */
+@@ -1506,8 +1533,10 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
+ 		const visibleReports = reports ? this.#filterUsageReports(reports) : null;
+ 		const matched = visibleReports ? matchUsageReport(visibleReports, provider, credential) : null;
+ 		const overlay = this.#getActiveUsageOverlay(provider, credential);
+-		if (matched && overlay) return mergeUsageReports(matched, overlay);
+-		return overlay ?? matched;
++		const now = Date.now();
++		if (!matched) return overlay && now - overlay.report.fetchedAt < USAGE_CACHE_TTL_MS ? overlay.report : null;
++		const newer = overlay && newerOverlay(matched, overlay, now);
++		return newer ? mergeUsageReports(matched, newer) : matched;
+ 	}
+ 
+ 	/**
+@@ -1554,16 +1583,21 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
+ 		const key = usageOverlayKey(provider, credential);
+ 		if (!key) return false;
+ 		const activeOverlay = this.#getActiveUsageOverlay(provider, credential);
+-		this.#usageOverlays.set(key, activeOverlay ? mergeUsageReports(activeOverlay, report) : report);
++		const seenAt = new Map(activeOverlay?.seenAt);
++		for (const limit of report.limits) seenAt.set(limit.id, report.fetchedAt);
++		this.#usageOverlays.set(key, {
++			report: activeOverlay ? mergeUsageReports(activeOverlay.report, report) : report,
++			seenAt,
++		});
+ 		return true;
+ 	}
+ 
+-	#getActiveUsageOverlay(provider: Provider, credential: OAuthCredential): UsageReport | undefined {
++	#getActiveUsageOverlay(provider: Provider, credential: OAuthCredential): UsageOverlay | undefined {
+ 		const key = usageOverlayKey(provider, credential);
+ 		if (!key) return undefined;
+ 		const overlay = this.#usageOverlays.get(key);
+ 		if (!overlay) return undefined;
+-		if (Date.now() - overlay.fetchedAt >= USAGE_CACHE_TTL_MS) {
++		if (Date.now() - overlay.report.fetchedAt >= USAGE_OVERLAY_TTL_MS) {
+ 			this.#usageOverlays.delete(key);
+ 			return undefined;
+ 		}
+@@ -1571,18 +1605,20 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
+ 	}
+ 
+ 	#applyUsageOverlays(reports: UsageReport[]): UsageReport[] {
++		const now = Date.now();
+ 		const overlays = [...this.#usageOverlays.values()].filter(
+-			overlay => Date.now() - overlay.fetchedAt < USAGE_CACHE_TTL_MS,
++			overlay => now - overlay.report.fetchedAt < USAGE_OVERLAY_TTL_MS,
+ 		);
+ 		if (overlays.length === 0) return reports;
+ 		const merged = [...reports];
+ 		for (const overlay of overlays) {
+-			const matchIndex = findMatchingReportIndex(merged, overlay);
++			const matchIndex = findMatchingReportIndex(merged, overlay.report);
+ 			if (matchIndex === -1) {
+-				merged.push(overlay);
+-			} else {
+-				merged[matchIndex] = mergeUsageReports(merged[matchIndex]!, overlay);
++				if (now - overlay.report.fetchedAt < USAGE_CACHE_TTL_MS) merged.push(overlay.report);
++				continue;
+ 			}
++			const newer = newerOverlay(merged[matchIndex]!, overlay, now);
++			if (newer) merged[matchIndex] = mergeUsageReports(merged[matchIndex]!, newer);
+ 		}
+ 		return merged;
+ 	}
+diff --git a/packages/ai/src/auth-gateway/server.ts b/packages/ai/src/auth-gateway/server.ts
+index 7bb34b98..0eac302c 100644
+--- a/packages/ai/src/auth-gateway/server.ts
++++ b/packages/ai/src/auth-gateway/server.ts
+@@ -451,6 +451,15 @@ interface GatewayTurn {
+ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
+ 	const { bootOpts, model, client, context, streamOpts, lease, controller, requestId, startedAt, peer, wire } = turn;
+ 	const aborted = (): Response => wire.errorResponse(499, "request_aborted", "client closed request");
++	// Each answer's rate-limit headers say how full its account is, between the broker's polls.
++	streamOpts.onResponse = (response, served = model) => {
++		bootOpts.storage.usage.ingestHeaders(served.provider, response.headers, {
++			sessionId: streamOpts.sessionId,
++			baseUrl: served.baseUrl,
++			responseStatus: response.status,
++			credentialId: response.credentialId,
++		});
++	};
+ 
+ 	logger.info("auth-gateway request", {
+ 		requestId,
+diff --git a/packages/ai/src/auth/usage-cache.ts b/packages/ai/src/auth/usage-cache.ts
+index 5e4daef3..1962458c 100644
+--- a/packages/ai/src/auth/usage-cache.ts
++++ b/packages/ai/src/auth/usage-cache.ts
+@@ -88,7 +88,13 @@ function withoutRawPayload(value: unknown): unknown {
+  * claim was sent cannot reflect it, so a tie counts as pre-spend.
+  */
+ function withoutSpentReset(report: UsageReport, { cleared, spentAt }: SpentReset): UsageReport | null {
+-	if (spentAt !== undefined && report.fetchedAt > spentAt) return report;
++	if (spentAt !== undefined && report.fetchedAt > spentAt) {
++		// Its usage postdates the spend, but it may reuse saved resets read before it.
++		const read = report.metadata?.resetCreditsRead;
++		if (!isRecord(read) || typeof read.at !== "number" || read.at > spentAt) return report;
++		const { resetCredits: _stale, ...rest } = report;
++		return rest;
++	}
+ 	if (!cleared) return null;
+ 	const { resetCredits: _spent, ...rest } = report;
+ 	return { ...rest, limits: report.limits.filter(limit => !cleared.includes(limit.id)) };
 diff --git a/packages/ai/src/auth/usage.ts b/packages/ai/src/auth/usage.ts
-index 0029ef45..84fe9a5d 100644
+index 0029ef45..be523db6 100644
 --- a/packages/ai/src/auth/usage.ts
 +++ b/packages/ai/src/auth/usage.ts
-@@ -59,6 +59,9 @@ import {
+@@ -59,6 +59,11 @@ import {
  	usageReportScopeAccountId,
  } from "./usage-report";
  
-+/** Accounts of one provider a usage poll probes at once. */
-+const USAGE_POLL_LANES = 3;
++/** Accounts of one provider a background usage poll probes at once. */
++const USAGE_POLL_LANES = 2;
++/** A background poll starts one provider's probes at least this far apart. */
++const USAGE_POLL_SPACING_MS = 500;
 +
  /** Convert an OAuth usage credential into a refreshable stored shape; used by probes and health. */
  export function buildRefreshableOauthCredential(credential: UsageCredential): OAuthCredential | null {
  	if (!credential.accessToken || !credential.refreshToken || credential.expiresAt === undefined) {
-@@ -1144,23 +1147,31 @@ export class UsageService implements UsageApi {
+@@ -172,6 +177,11 @@ export class UsageService implements UsageApi {
+ 	#rowFailureKeys = new Map<string, string>();
+ 	/** How long a fetched report stays fresh; `null` turns polling off (see {@link #offProbeDue}). */
+ 	#refreshIntervalMs: number | null = USAGE_REPORT_TTL_MS;
++	/** Per provider, on `performance`'s clock. */
++	readonly #nextProbeSlotAt = new Map<Provider, number>();
++	/** When each report was last probed, in probe order, so a poll asks the longest waiting first. */
++	readonly #probeOrder = new Map<string, number>();
++	#probeCount = 0;
+ 	/** Polling off: the cache refresh epoch each report key last probed under. */
+ 	#offProbedEpochs = new Map<string, number>();
+ 	readonly fetch: typeof fetch;
+@@ -532,10 +542,18 @@ export class UsageService implements UsageApi {
+ 		return true;
+ 	}
+ 
++	/** Wait for `provider`'s next probe start, {@link USAGE_POLL_SPACING_MS} after the one before it. */
++	async #probeSlot(provider: Provider): Promise<void> {
++		const now = performance.now();
++		const slot = Math.max(now, this.#nextProbeSlotAt.get(provider) ?? 0);
++		this.#nextProbeSlotAt.set(provider, slot + USAGE_POLL_SPACING_MS);
++		if (slot > now) await Bun.sleep(slot - now);
++	}
++
+ 	/** Cache a credential report with jitter and failure cooldown. */
+ 	async #fetchUsageCached(
+ 		request: UsageRequestDescriptor,
+-		options: { timeoutMs?: number; background?: boolean } = {},
++		options: { timeoutMs?: number; background?: boolean; spaced?: boolean } = {},
+ 	): Promise<UsageReport | null> {
+ 		const timeoutMs = options.timeoutMs;
+ 		const cacheKey = this.#deps.cache.reportKey(request);
+@@ -590,6 +608,13 @@ export class UsageService implements UsageApi {
+ 		const refreshEpoch = this.#deps.cache.refreshEpoch(request.provider);
+ 		const recoveryEpoch = this.#deps.cache.recoveryEpoch(request.provider);
+ 		const promise = (async () => {
++			if (options.spaced) {
++				await this.#probeSlot(request.provider);
++				// Another account may have been refused while this one waited its turn.
++				const held = this.#deps.cache.get<null>(this.#deps.cache.throttleKey(request));
++				if (held && held.expiresAt > Date.now()) return this.#deps.cache.lastGood(cacheKey);
++			}
++			this.#probeOrder.set(cacheKey, ++this.#probeCount);
+ 			const result = await this.#fetchUsageUncached(request, timeoutMs);
+ 			// Block marks bump the generation too: a report racing a fresh 429 may
+ 			// predate it, so it answers this probe but is neither cached nor used
+@@ -1144,7 +1169,11 @@ export class UsageService implements UsageApi {
  	}
  
  	/**
 -	 * Fetch every requested report, keeping normal polls parallel while a
--	 * manually invalidated provider probes accounts one at a time.
-+	 * Fetch every requested report. A provider's accounts share a few lanes, so
-+	 * a poll that finds a whole pool stale does not reach a per-IP rate limit in
-+	 * one burst, and accounts still queued when one is refused see the hold and
-+	 * do not ask. A manually invalidated provider probes accounts one at a time.
++	 * Fetch every requested report. A provider's accounts share two lanes, and a
++	 * background poll spaces its probes, so a poll that finds a whole pool stale
++	 * does not reach a per-IP rate limit in one burst, and accounts still queued
++	 * when one is refused see the hold and do not ask. The account probed longest
++	 * ago goes first, so one that keeps being refused cannot starve the rest. A
+ 	 * manually invalidated provider probes accounts one at a time.
  	 */
  	#fetchUsageRequests(
- 		requests: readonly UsageRequestDescriptor[],
+@@ -1152,23 +1181,33 @@ export class UsageService implements UsageApi {
  		serializedProviders: ReadonlySet<Provider>,
  		background: boolean | undefined,
  	): Promise<Array<UsageReport | null>> {
 -		const tails = new Map<Provider, Promise<void>>();
-+		const queued = new Map<Provider, number>();
-+		const tails = new Map<string, Promise<void>>();
- 		const options = { timeoutMs: this.requestTimeoutMs, background };
- 		return Promise.all(
- 			requests.map(request => {
+-		const options = { timeoutMs: this.requestTimeoutMs, background };
+-		return Promise.all(
+-			requests.map(request => {
 -				if (!serializedProviders.has(request.provider)) return this.#fetchUsageCached(request, options);
 -				const tail = tails.get(request.provider) ?? Promise.resolve();
 -				const current = tail.then(() => this.#fetchUsageCached(request, options));
-+				const { provider } = request;
-+				const position = queued.get(provider) ?? 0;
-+				queued.set(provider, position + 1);
-+				const lane = `${provider}\0${serializedProviders.has(provider) ? 0 : position % USAGE_POLL_LANES}`;
-+				const tail = tails.get(lane);
-+				const current = tail
-+					? tail.then(() => this.#fetchUsageCached(request, options))
-+					: this.#fetchUsageCached(request, options);
- 				tails.set(
+-				tails.set(
 -					request.provider,
-+					lane,
- 					current.then(
- 						() => undefined,
- 						() => undefined,
+-					current.then(
+-						() => undefined,
+-						() => undefined,
+-					),
+-				);
+-				return current;
+-			}),
+-		).then(reports => reports.map((report, index) => tagReportCredentialId(report, requests[index])));
++		const queued = new Map<Provider, number>();
++		const tails = new Map<string, Promise<void>>();
++		const options = { timeoutMs: this.requestTimeoutMs, background, spaced: background };
++		const lastProbe = (request: UsageRequestDescriptor) =>
++			this.#probeOrder.get(this.#deps.cache.reportKey(request)) ?? 0;
++		const pending = new Map<UsageRequestDescriptor, Promise<UsageReport | null>>();
++		for (const request of requests.toSorted((left, right) => lastProbe(left) - lastProbe(right))) {
++			const { provider } = request;
++			const position = queued.get(provider) ?? 0;
++			queued.set(provider, position + 1);
++			const lane = `${provider}\0${serializedProviders.has(provider) ? 0 : position % USAGE_POLL_LANES}`;
++			const tail = tails.get(lane);
++			const current = tail
++				? tail.then(() => this.#fetchUsageCached(request, options))
++				: this.#fetchUsageCached(request, options);
++			tails.set(
++				lane,
++				current.then(
++					() => undefined,
++					() => undefined,
++				),
++			);
++			pending.set(request, current);
++		}
++		return Promise.all(requests.map(request => pending.get(request)!)).then(reports =>
++			reports.map((report, index) => tagReportCredentialId(report, requests[index])),
++		);
+ 	}
+ 
+ 	/**
 diff --git a/packages/ai/src/usage/claude.ts b/packages/ai/src/usage/claude.ts
-index b931d3c4..d133f02d 100644
+index b931d3c4..5fac0c15 100644
 --- a/packages/ai/src/usage/claude.ts
 +++ b/packages/ai/src/usage/claude.ts
-@@ -47,6 +47,35 @@ const EXTRA_USAGE_LIMIT_ID = "anthropic:extra";
+@@ -47,6 +47,107 @@ const EXTRA_USAGE_LIMIT_ID = "anthropic:extra";
   * the account's quota rather than an overage wallet.
   */
  const SPEND_ONLY_KEY = "spendOnly";
-+/** Report metadata key: when the saved resets were last read upstream, and the limits exhausted then. */
++/** Report metadata key: until when the last saved-reset read holds, and the limits exhausted at it. */
 +const RESETS_READ_KEY = "resetCreditsRead";
-+/** Saved resets change over days, so a report reuses the last read this long. */
-+const RESETS_REUSE_MS = HOUR_MS;
++/** Report metadata key: until when the last plan and fast-mode reads hold. */
++const ACCOUNT_READ_KEY = "accountReadUntil";
++/** Saved resets, plan and fast mode change over days, so a report reuses their last read this long. */
++const SLOW_READ_MS = HOUR_MS;
++/** A failed saved-reset read is not repeated sooner. */
++const FAILED_READ_MS = 15 * 60_000;
++/** Near a saved reset's expiry its state is read this often: a late change would otherwise be missed. */
++const EXPIRING_READ_MS = 15 * 60_000;
++const EXPIRING_WITHIN_MS = 2 * HOUR_MS;
++/** Longest a refused reset read holds the account's usage polls, whatever the answer asks for: resets are lost by not looking. */
++const RESETS_HOLD_MS = 5 * 60_000;
++/** How long an account whose usage did not change goes without a poll. */
++const IDLE_POLL_MS = 15 * 60_000;
++/** A window's reset is polled for this soon after it. */
++const AFTER_RESET_POLL_MS = 60_000;
++
++/** `ms` plus up to a quarter, so accounts read together drift apart. */
++function jittered(ms: number): number {
++	return ms * (1 + Math.random() * 0.25);
++}
 +
 +function exhaustedLimitIds(report: UsageReport | null): string {
 +	return (report?.limits ?? [])
@@ -100,26 +373,80 @@ index b931d3c4..d133f02d 100644
 +		.join(",");
 +}
 +
++/** A window's usage fell without the window ending: its account spent a reset somewhere. */
++function usageFellWithinWindow(report: UsageReport, previous: UsageReport): boolean {
++	const before = new Map(previous.limits.map(limit => [limit.id, limit]));
++	return report.limits.some(limit => {
++		const last = before.get(limit.id);
++		const used = resolveUsedFraction(limit);
++		const lastUsed = last && resolveUsedFraction(last);
++		const resetsAt = limit.window?.resetsAt;
++		const lastResetsAt = last?.window?.resetsAt;
++		if (used === undefined || lastUsed === undefined || resetsAt === undefined || lastResetsAt === undefined)
++			return false;
++		return used < lastUsed - 0.02 && Math.abs(resetsAt - lastResetsAt) < 5 * 60_000;
++	});
++}
++
 +/**
-+ * Whether the previous report's saved resets still answer for `report`. Not once
-+ * they are an hour old, an account reached or left a limit (which can change
-+ * what is usable), or a reset expired. A spend drops them from the report.
++ * Whether the previous report's saved-reset read, failed or not, still answers
++ * for `report`. Not once it is due again, or something that changes the answer
++ * has happened since: the account reached or left a limit, spent a reset, came
++ * off a cooldown, or a reset expired. A reset near its expiry is read more often.
 + */
 +function reusesResetCredits(report: UsageReport | null, previous: UsageReport | undefined, nowMs: number): boolean {
 +	const read = previous?.metadata?.[RESETS_READ_KEY];
-+	if (!report || !previous?.resetCredits || !isRecord(read) || typeof read.at !== "number") return false;
++	if (!report || !isRecord(read) || typeof read.until !== "number" || typeof read.at !== "number") return false;
++	if (!previous?.resetCredits && read.failed !== true) return false;
 +	const readAt = read.at;
-+	if (nowMs < readAt || nowMs - readAt >= RESETS_REUSE_MS || read.exhausted !== exhaustedLimitIds(report))
-+		return false;
-+	return !previous.resetCredits.credits?.some(credit => {
++	if (nowMs < readAt || nowMs >= read.until || read.exhausted !== exhaustedLimitIds(report)) return false;
++	if (previous && usageFellWithinWindow(report, previous)) return false;
++	const cooldownUntil = Date.parse(previous?.resetCredits?.cooldownUntil ?? "");
++	if (cooldownUntil > readAt && cooldownUntil <= nowMs) return false;
++	return !previous?.resetCredits?.credits?.some(credit => {
 +		const expiresAt = credit.expiresAt ? Date.parse(credit.expiresAt) : Number.NaN;
-+		return expiresAt > readAt && expiresAt <= nowMs;
++		if (!(expiresAt > readAt) || credit.remainingCount === 0) return false;
++		if (expiresAt <= nowMs) return true;
++		if (expiresAt - nowMs >= EXPIRING_WITHIN_MS) return false;
++		// One that is not usable yet may be at any poll; a failed read still waits its turn.
++		return nowMs - readAt >= EXPIRING_READ_MS || (credit.usable === false && read.failed !== true);
 +	});
++}
++
++/**
++ * How long an idle account goes without a poll: its windows read the same as at
++ * the last one and no response headers have moved them since. Never past the
++ * next window reset or the end of a reset cooldown. Undefined for an account in
++ * use, or with a saved reset about to expire.
++ */
++function idlePollAfterMs(report: UsageReport, previous: UsageReport | undefined, nowMs: number): number | undefined {
++	if (!previous || previous.metadata?.headersUpdatedAt !== undefined || report.limits.length === 0) return undefined;
++	if (report.limits.length !== previous.limits.length) return undefined;
++	const resets = report.resetCredits;
++	const expiring = resets?.credits?.some(credit => {
++		const untilExpiry = Date.parse(credit.expiresAt ?? "") - nowMs;
++		return credit.remainingCount !== 0 && untilExpiry > 0 && untilExpiry < EXPIRING_WITHIN_MS + IDLE_POLL_MS;
++	});
++	if (expiring) return undefined;
++	const before = new Map(previous.limits.map(limit => [limit.id, limit]));
++	let pollAfterMs = jittered(IDLE_POLL_MS);
++	const cooldownMs = Date.parse(resets?.cooldownUntil ?? "") - nowMs;
++	if (cooldownMs > 0) pollAfterMs = Math.min(pollAfterMs, cooldownMs + jittered(AFTER_RESET_POLL_MS));
++	for (const limit of report.limits) {
++		const last = before.get(limit.id);
++		if (!last || resolveUsedFraction(last) !== resolveUsedFraction(limit)) return undefined;
++		const resetsAt = limit.window?.resetsAt;
++		if (resetsAt === undefined) continue;
++		// A window that has ended is about to read differently.
++		if (resetsAt <= nowMs) return undefined;
++		pollAfterMs = Math.min(pollAfterMs, resetsAt - nowMs + jittered(AFTER_RESET_POLL_MS));
++	}
++	return pollAfterMs;
 +}
  
  /**
   * Shared gates the payload positively declares inactive: the bucket field is
-@@ -786,17 +815,21 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
+@@ -786,17 +887,25 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
  	}
  	if (!payload || baseUrl === undefined) return null;
  	const report = parseClaudeUsagePayload(payload, credential, `${baseUrl}/usage`);
@@ -146,46 +473,176 @@ index b931d3c4..d133f02d 100644
 +					baseUrl: params.baseUrl,
 +					fetch: ctx.fetch,
 +					signal: params.signal,
++					onRateLimited: delayMs =>
++						ctx.onRateLimit?.(
++							delayMs === undefined ? null : String(Math.ceil(Math.min(delayMs, RESETS_HOLD_MS) / 1000)),
++						),
 +				}));
  	const hasResetInventory =
  		resetCreditList !== null &&
  		(resetCreditList.availableCount > 0 ||
-@@ -835,12 +868,28 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
+@@ -812,13 +921,27 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
+ 	};
+ 	let accountId = result.metadata?.accountId ?? credential.accountId;
+ 	let email = result.metadata?.email ?? credential.email;
+-	// Fetched every time: the plan can change under a long-lived credential
++	// Read again every so often: the plan can change under a long-lived credential
+ 	// (upgrade, downgrade), and `/usage` never reports it. A failed probe keeps
+ 	// the plan the previous report carried.
+-	const [profile, fastModeEnabled] = await Promise.all([
+-		fetchProfile(baseUrl, headers, ctx, params.signal),
+-		fetchFastModeEnabled(baseUrl, accessToken, ctx, params.signal),
+-	]);
++	const previousMetadata = ctx.previousReport?.metadata;
++	const accountReadUntil = previousMetadata?.[ACCOUNT_READ_KEY];
++	const reuseAccount =
++		typeof accountReadUntil === "number" && now < accountReadUntil && accountReadUntil - now <= 2 * SLOW_READ_MS;
++	accountId ??=
++		reuseAccount && typeof previousMetadata?.accountId === "string" ? previousMetadata.accountId : undefined;
++	email ??= reuseAccount && typeof previousMetadata?.email === "string" ? previousMetadata.email : undefined;
++	const [profile, fastModeEnabled] = reuseAccount
++		? [null, undefined]
++		: await Promise.all([
++				fetchProfile(baseUrl, headers, ctx, params.signal),
++				fetchFastModeEnabled(baseUrl, accessToken, ctx, params.signal),
++			]);
++	const accountReadHolds = reuseAccount
++		? accountReadUntil
++		: profile
++			? now + jittered(fastModeEnabled === undefined ? FAILED_READ_MS : SLOW_READ_MS)
++			: undefined;
+ 	const plan = claudeProfilePlan(profile) ?? usageSubscriptionPlan(ctx.previousReport);
+ 	const rateLimitTier =
+ 		isRecord(profile) && isRecord(profile.organization) ? profile.organization.rate_limit_tier : undefined;
+@@ -835,12 +958,34 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
  	if (resetCreditList) {
  		const { orgId, baseUrl: _baseUrl, report: _report, ...resetCredits } = resetCreditList;
  		result.resetCredits = resetCredits;
 -		if (orgId) result.metadata = { ...result.metadata, orgId };
-+		result.metadata = {
-+			...result.metadata,
-+			...(orgId ? { orgId } : {}),
-+			[RESETS_READ_KEY]: { at: now, exhausted: exhaustedLimitIds(report) },
-+		};
- 	} else if (ctx.previousReport?.resetCredits) {
+-	} else if (ctx.previousReport?.resetCredits) {
 -		// `null` means the reset probe failed (timeout, 429, malformed body), not
 -		// that the account has no saved resets. Keep the block this credential
 -		// last reported instead of dropping banked resets from the report.
 -		result.resetCredits = ctx.previousReport.resetCredits;
++		result.metadata = {
++			...result.metadata,
++			...(orgId ? { orgId } : {}),
++			[RESETS_READ_KEY]: { at: now, until: now + jittered(SLOW_READ_MS), exhausted: exhaustedLimitIds(report) },
++		};
++	} else {
 +		// `null` means the last read is reused, or the reset probe failed (timeout,
 +		// 429, malformed body), not that the account has no saved resets. Keep the
 +		// block this credential last reported instead of dropping banked resets
-+		// from the report; a failed probe leaves its age alone, so the next poll retries.
++		// from the report. A failed probe is repeated sooner than a good one, not on
++		// the next poll.
 +		// The used fractions a grant carried belong to that read: these limits are newer.
-+		const { orgId, [RESETS_READ_KEY]: read } = ctx.previousReport.metadata ?? {};
-+		const { credits, ...inventory } = ctx.previousReport.resetCredits;
-+		result.resetCredits = {
-+			...inventory,
-+			...(credits ? { credits: credits.map(({ usedFractions: _stale, ...credit }) => credit) } : {}),
-+		};
++		const { orgId, [RESETS_READ_KEY]: read } = ctx.previousReport?.metadata ?? {};
++		const kept = ctx.previousReport?.resetCredits;
++		if (kept) {
++			const { credits, ...inventory } = kept;
++			result.resetCredits = {
++				...inventory,
++				...(credits ? { credits: credits.map(({ usedFractions: _stale, ...credit }) => credit) } : {}),
++			};
++		}
 +		result.metadata = {
 +			...(orgId === undefined ? {} : { orgId }),
 +			...result.metadata,
-+			...(read === undefined ? {} : { [RESETS_READ_KEY]: read }),
++			[RESETS_READ_KEY]: reuseResets
++				? read
++				: { at: now, until: now + jittered(FAILED_READ_MS), exhausted: exhaustedLimitIds(report), failed: true },
 +		};
  	}
  	result.metadata = {
  		...result.metadata,
+@@ -850,7 +995,10 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
+ 		...(plan ? { subscriptionPlan: plan } : {}),
+ 		...(typeof fastMode === "boolean" ? { [FAST_MODE_KEY]: fastMode } : {}),
+ 		...(typeof spendOnly === "boolean" ? { [SPEND_ONLY_KEY]: spendOnly } : {}),
++		...(accountReadHolds === undefined ? {} : { [ACCOUNT_READ_KEY]: accountReadHolds }),
+ 	};
++	const pollAfterMs = idlePollAfterMs(result, ctx.previousReport, now);
++	if (pollAfterMs !== undefined) result.metadata.pollAfterMs = pollAfterMs;
+ 	return result;
+ }
+ 
+diff --git a/packages/ai/test/auth-gateway-usage.test.ts b/packages/ai/test/auth-gateway-usage.test.ts
+index 1bfda736..74a2b6ee 100644
+--- a/packages/ai/test/auth-gateway-usage.test.ts
++++ b/packages/ai/test/auth-gateway-usage.test.ts
+@@ -2,6 +2,8 @@ import { expect, test, vi } from "bun:test";
+ import { AuthStorage, REMOTE_REFRESH_SENTINEL } from "@oh-my-pi/pi-ai";
+ import { AuthBrokerClient, RemoteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
+ import type { UsageReport } from "@oh-my-pi/pi-ai/usage";
++import { claudeUsageProvider } from "@oh-my-pi/pi-ai/usage/claude";
++import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
+ import { startGateway } from "./helpers/tai7";
+ 
+ test("excluded providers stay out of usage and credential health", async () => {
+@@ -59,3 +61,61 @@ test("excluded providers stay out of usage and credential health", async () => {
+ 		fetchUsage.mockRestore();
+ 	}
+ });
++
++test("a chat answer's rate-limit headers update the usage of the account that gave it", async () => {
++	const model = getBundledModels("anthropic").find(candidate => candidate.id.includes("sonnet"))!;
++	const storage = await AuthStorage.create(":memory:", {
++		usageProviderResolver: provider => (provider === "anthropic" ? claudeUsageProvider : undefined),
++		usageFetch: (async () => Response.json({})) as unknown as typeof fetch,
++	});
++	await storage.credentials.set("anthropic", [
++		{
++			type: "oauth",
++			access: "sk-ant-oat01-1",
++			refresh: "refresh",
++			expires: Date.now() + 86_400_000,
++			accountId: "account-1",
++			email: "one@example.com",
++			orgId: "org-1",
++		},
++	]);
++	const events = [
++		{ type: "message_start", message: { id: "msg_1", role: "assistant", content: [], usage: { input_tokens: 1 } } },
++		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
++		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
++		{ type: "content_block_stop", index: 0 },
++		{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
++		{ type: "message_stop" },
++	];
++	const resetsAt = String(Math.floor(Date.now() / 1000) + 3_600);
++	const gateway = await startGateway({
++		storage,
++		models: [model],
++		upstream: () =>
++			new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
++				headers: {
++					"content-type": "text/event-stream",
++					"anthropic-ratelimit-unified-5h-utilization": "0.46",
++					"anthropic-ratelimit-unified-5h-reset": resetsAt,
++				},
++			}),
++	});
++	try {
++		const ingest = vi.spyOn(storage.usage, "ingestHeaders");
++		for (const stream of [false, true]) {
++			const response = await gateway.post("/v1/messages", {
++				model: model.id,
++				max_tokens: 8,
++				stream,
++				messages: [{ role: "user", content: "hi" }],
++			});
++			await response.text();
++		}
++		expect(ingest.mock.calls.map(([provider, , options]) => [provider, options?.credentialId])).toEqual(
++			Array(2).fill(["anthropic", storage.oauth.accounts("anthropic")[0]!.credentialId]),
++		);
++		expect(ingest.mock.results[0]?.value).toBe(true);
++	} finally {
++		await gateway.close();
++	}
++});
 diff --git a/packages/ai/test/auth-storage-usage-cache.test.ts b/packages/ai/test/auth-storage-usage-cache.test.ts
-index f1c98969..5adc74b9 100644
+index f1c98969..55f479b4 100644
 --- a/packages/ai/test/auth-storage-usage-cache.test.ts
 +++ b/packages/ai/test/auth-storage-usage-cache.test.ts
 @@ -117,6 +117,7 @@ function apiKeyRow(id: number, provider: string, key: string): StoredAuthCredent
@@ -205,7 +662,7 @@ index f1c98969..5adc74b9 100644
  
  		const first = await firstReport(storage);
  		expect(first.resetCredits).toMatchObject({ availableCount: 1, nextCreditId: "grant_1" });
-@@ -327,11 +328,91 @@ describe("AuthStorage usage cache: Claude endpoint", () => {
+@@ -327,11 +328,223 @@ describe("AuthStorage usage cache: Claude endpoint", () => {
  		// Anthropic rate-limits `/usage` per source IP; the plain read succeeds while the Cedar probe is refused.
  		probeStatus = 429;
  		expireCachePayloads(store);
@@ -216,11 +673,15 @@ index f1c98969..5adc74b9 100644
  		expect(second.resetCredits).toMatchObject({ availableCount: 1, nextCreditId: "grant_1" });
  	});
  
-+	it("reads saved resets hourly, or when an account reaches a limit, while usage keeps refreshing", async () => {
-+		let now = 1_800_000_000_000;
-+		vi.spyOn(Date, "now").mockImplementation(() => now);
-+		let utilization = 25;
-+		const requests = { usage: 0, resets: 0 };
++	/** A row that stores its organization, so a reset read needs no profile to name it. */
++	function orgRow(id: number, expires: number): StoredAuthCredential {
++		const row = oauthRow(id, `user${id}@example.com`, expires);
++		return { ...row, credential: { ...row.credential, orgId: "org_1" } as AuthCredential };
++	}
++
++	/** Claude's usage, saved-reset, profile and fast-mode endpoints, counting requests to each. */
++	function countingClaude(state: { utilization: number; resetsAt?: string; resetStatus?: number }) {
++		const requests = { usage: 0, resets: 0, profile: 0, fastMode: 0 };
 +		const grant = {
 +			id: "grant_1",
 +			resets_left: 1,
@@ -230,70 +691,290 @@ index f1c98969..5adc74b9 100644
 +			percent_used: { five_hour: 25 },
 +		};
 +		const usageFetch = routedFetch(url => {
-+			const body = { five_hour: { utilization, resets_at: "2099-09-23T00:00:00Z" } };
-+			if (url.pathname.endsWith("/profile")) return Response.json({ organization: { uuid: "org_1" } });
-+			if (!url.pathname.endsWith("/usage")) return Response.json({});
++			const window = { utilization: state.utilization, resets_at: state.resetsAt ?? "2099-09-23T00:00:00Z" };
++			if (url.pathname.endsWith("/profile")) {
++				requests.profile += 1;
++				return Response.json({
++					organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" },
++				});
++			}
++			if (!url.pathname.endsWith("/usage")) {
++				requests.fastMode += 1;
++				return Response.json({ enabled: true });
++			}
 +			if (!url.searchParams.has("cedar_ember")) {
 +				requests.usage += 1;
-+				return Response.json({ ...body, cedar_ember: null });
++				return Response.json({ five_hour: window, cedar_ember: null });
 +			}
 +			requests.resets += 1;
++			if (state.resetStatus) return Response.json({}, { status: state.resetStatus });
 +			return Response.json({
-+				...body,
++				five_hour: window,
 +				cedar_ember: { eligible: true, grants: [grant], next_grant_id: "grant_1" },
 +			});
 +		});
-+		const { storage } = await setup({ usageFetch }, [oauthRow(1, "a@example.com", now + DAY_MS)]);
++		return { requests, usageFetch };
++	}
++
++	it("reads resets, plan and fast mode hourly while a busy account's usage keeps refreshing", async () => {
++		let now = 1_800_000_000_000;
++		vi.spyOn(Date, "now").mockImplementation(() => now);
++		const state = { utilization: 25 };
++		const { requests, usageFetch } = countingClaude(state);
++		const { storage } = await setup({ usageFetch }, [orgRow(1, now + DAY_MS)]);
 +		for (let poll = 0; poll < 11; poll++) {
-+			const { resetCredits } = await firstReport(storage);
++			const { resetCredits, metadata } = await firstReport(storage);
 +			expect(resetCredits?.nextCreditId).toBe("grant_1");
 +			// The fractions a grant carries describe the moment it was read.
 +			expect(resetCredits?.credits?.[0]?.usedFractions).toEqual(poll === 0 ? { "anthropic:5h": 0.25 } : undefined);
++			expect(metadata).toMatchObject({ subscriptionPlan: "Max 5x", fastMode: true });
++			state.utilization += 1;
 +			now += 5 * 60_000;
 +		}
-+		expect(requests).toEqual({ usage: 11, resets: 1 });
++		expect(requests).toEqual({ usage: 11, resets: 1, profile: 1, fastMode: 1 });
 +
-+		utilization = 100;
++		// Reaching a limit can change what is usable, so the resets are read again.
++		state.utilization = 100;
 +		await firstReport(storage);
-+		expect(requests.resets).toBe(2);
-+		now += 5 * 60_000;
++		expect(requests).toMatchObject({ resets: 2, profile: 1 });
++		now += 80 * 60_000;
 +		await firstReport(storage);
-+		expect(requests.resets).toBe(2);
-+		now += 56 * 60_000;
-+		await firstReport(storage);
-+		expect(requests.resets).toBe(3);
++		expect(requests).toMatchObject({ resets: 3, profile: 2, fastMode: 2 });
 +	});
 +
-+	it("probes a stale pool a few accounts at a time and stops at the first 429", async () => {
-+		const rows = Array.from({ length: 9 }, (_, index) => oauthRow(index + 1, `user${index}@example.com`));
-+		const asked = new Set<string>();
++	it("polls an idle account every 15 minutes, but soon after its window resets", async () => {
++		let now = 1_800_000_000_000;
++		vi.spyOn(Date, "now").mockImplementation(() => now);
++		vi.spyOn(Math, "random").mockReturnValue(0);
++		const state = { utilization: 100, resetsAt: new Date(now + 48 * 60_000).toISOString() };
++		const { requests, usageFetch } = countingClaude(state);
++		const { storage } = await setup({ usageFetch }, [orgRow(1, now + DAY_MS)]);
++		const polledAt: number[] = [];
++		for (let minute = 0; minute <= 52; minute++) {
++			const before = requests.usage;
++			await storage.usage.reports();
++			if (requests.usage > before) polledAt.push(minute);
++			now += 60_000;
++		}
++		expect(polledAt).toEqual([0, 5, 20, 35, 49]);
++	});
++
++	it("does not repeat a failed reset read on the next poll, and holds the endpoint after its 429", async () => {
++		let now = 1_800_000_000_000;
++		vi.spyOn(Date, "now").mockImplementation(() => now);
++		const state = { utilization: 25, resetStatus: 400 };
++		const { requests, usageFetch } = countingClaude(state);
++		const { storage } = await setup({ usageFetch }, [orgRow(1, now + DAY_MS)]);
++		await storage.usage.reports();
++		const failed = requests.resets;
++		for (const minutes of [5, 5]) {
++			now += minutes * 60_000;
++			state.utilization += 1;
++			await storage.usage.reports();
++		}
++		expect(requests).toMatchObject({ usage: 3, resets: failed });
++
++		state.resetStatus = 429;
++		now += 10 * 60_000;
++		state.utilization += 1;
++		await storage.usage.reports();
++		expect(requests.resets).toBeGreaterThan(failed);
++		const held = { ...requests };
++		now += 30_000;
++		await storage.usage.invalidate("anthropic");
++		await storage.usage.reports();
++		expect(requests).toEqual(held);
++	});
++
++	it("sees a reset become usable shortly before it expires, and one spent elsewhere", async () => {
++		let now = 1_800_000_000_000;
++		vi.spyOn(Date, "now").mockImplementation(() => now);
++		const start = now;
++		let utilization = 60;
++		let spent = false;
++		const usageFetch = routedFetch(url => {
++			const window = { utilization, resets_at: "2099-09-23T00:00:00Z" };
++			if (!url.pathname.endsWith("/usage")) return Response.json({});
++			if (!url.searchParams.has("cedar_ember")) return Response.json({ seven_day: window });
++			const grant = {
++				id: "grant_1",
++				resets_left: spent ? 0 : 1,
++				usable_now: !spent && now >= start + 10 * 60_000,
++				ends_at: new Date(start + 110 * 60_000).toISOString(),
++				clears: ["seven_day"],
++				blocking: [],
++			};
++			return Response.json({
++				seven_day: window,
++				cedar_ember: { eligible: true, grants: [grant], next_grant_id: spent ? null : "grant_1" },
++			});
++		});
++		const { storage } = await setup({ usageFetch }, [orgRow(1, now + DAY_MS)]);
++		const poll = async (minutes: number) => {
++			now += minutes * 60_000;
++			utilization += 0.5;
++			return (await firstReport(storage)).resetCredits?.credits?.[0];
++		};
++		expect((await poll(0))?.usable).toBe(false);
++		expect((await poll(5))?.usable).toBe(false);
++		expect((await poll(6))?.usable).toBe(true);
++
++		// Usage falling inside its window means a reset was spent, here or on claude.ai.
++		spent = true;
++		utilization = 1;
++		expect((await poll(5))?.remainingCount).toBe(0);
++	});
++
++	it("keeps refreshing every other account while one is refused on every poll", async () => {
++		let now = 1_800_000_000_000;
++		vi.spyOn(Date, "now").mockImplementation(() => now);
++		const rows = Array.from({ length: 9 }, (_, index) => orgRow(index + 1, now + DAY_MS));
++		const refreshedAt = new Map<string, number>();
++		let utilization = 1;
++		const usageFetch = (async (input: string | URL | Request, init?: RequestInit) => {
++			const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
++			if (!url.pathname.endsWith("/usage")) return Response.json({});
++			const account = new Headers(init?.headers).get("authorization") ?? "";
++			if (account.endsWith("oat-1")) return Response.json({ error: {} }, { status: 429 });
++			if (!url.search) refreshedAt.set(account, now);
++			return Response.json({ five_hour: { utilization, resets_at: "2099-09-23T00:00:00Z" } });
++		}) as unknown as typeof fetch;
++		const { storage } = await setup({ usageFetch }, rows);
++		for (let poll = 0; poll < 12; poll++) {
++			now += 5 * 60_000;
++			utilization += 1;
++			await storage.usage.reports();
++		}
++		expect(refreshedAt.size).toBe(8);
++		expect(Math.min(...refreshedAt.values())).toBeGreaterThanOrEqual(now - 10 * 60_000);
++	});
++
++	it("probes a stale pool two accounts at a time, spaced, and stops at the first 429", async () => {
++		const rows = Array.from({ length: 5 }, (_, index) => oauthRow(index + 1, `user${index}@example.com`));
++		const startedAt = new Map<string, number>();
 +		let limited = false;
 +		let active = 0;
 +		let peak = 0;
 +		const usageFetch = (async (input: string | URL | Request, init?: RequestInit) => {
 +			const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
 +			if (!url.pathname.endsWith("/usage") || url.search !== "") return Response.json({});
-+			asked.add(new Headers(init?.headers).get("authorization") ?? "");
++			startedAt.set(new Headers(init?.headers).get("authorization") ?? "", performance.now());
 +			active += 1;
 +			peak = Math.max(peak, active);
-+			await Bun.sleep(1);
++			await Bun.sleep(600);
 +			active -= 1;
 +			return limited
 +				? Response.json({ error: {} }, { status: 429, headers: { "retry-after": "600" } })
 +				: Response.json(claudeUsageBody);
 +		}) as unknown as typeof fetch;
 +		const { store, storage } = await setup({ usageFetch }, rows);
-+		expect(await storage.usage.reports()).toHaveLength(9);
-+		expect(asked.size).toBe(9);
-+		expect(peak).toBe(3);
++		expect(await storage.usage.reports({ background: true })).toHaveLength(5);
++		const starts = [...startedAt.values()];
++		expect(starts).toHaveLength(5);
++		expect(peak).toBe(2);
++		for (let index = 1; index < starts.length; index++) {
++			expect(starts[index]! - starts[index - 1]!).toBeGreaterThan(450);
++		}
 +
-+		asked.clear();
++		startedAt.clear();
 +		limited = true;
 +		expireCachePayloads(store);
-+		expect(await storage.usage.reports()).toHaveLength(9);
-+		expect(asked.size).toBe(3);
++		expect(await storage.usage.reports({ background: true })).toHaveLength(5);
++		expect(startedAt.size).toBe(2);
 +	});
 +
  	it("waits a minute before re-polling Claude usage after a 429", async () => {
  		let now = 1_800_000_000_000;
  		vi.spyOn(Date, "now").mockImplementation(() => now);
+diff --git a/packages/ai/test/remote-auth-store.test.ts b/packages/ai/test/remote-auth-store.test.ts
+index 6165f38f..7b292912 100644
+--- a/packages/ai/test/remote-auth-store.test.ts
++++ b/packages/ai/test/remote-auth-store.test.ts
+@@ -753,6 +753,41 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
+ 		expect(fetchUsage).toHaveBeenCalledTimes(1);
+ 	});
+ 
++	test("header usage outlives an older broker report, limit by limit, until the broker reads again", async () => {
++		const start = Date.now();
++		let now = start;
++		const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
++		try {
++			const identity = { accountId: "account-a", email: "a@example.com" };
++			const later = { window: { resetsAt: start + 86_400_000 } };
++			const limits = (used: number) => [
++				limit("anthropic:5h", used, later),
++				limit("anthropic:7d:fable", used, later),
++			];
++			const reports = [report("anthropic", identity, limits(10))];
++			const { store } = offlineStore({ reports });
++			const cred = oauth({ access: "ax", ...identity });
++			const used = async () => {
++				const read = (await store.getUsageReport("anthropic", cred))!;
++				return ["anthropic:5h", "anthropic:7d:fable"].map(id => requireLimit(read, id).amount.used);
++			};
++			now = start + 60_000;
++			store.ingestUsageReport("anthropic", cred, report("anthropic", identity, limits(50)));
++			// Far past the 15s the broker's own answer is cached for: the account it calls idle is not.
++			now = start + 10 * 60_000;
++			expect(await used()).toEqual([50, 50]);
++
++			// The broker reads it; a later header moves only the limit it names.
++			reports[0] = report("anthropic", identity, limits(60));
++			now += 60_000;
++			store.ingestUsageReport("anthropic", cred, report("anthropic", identity, [limit("anthropic:5h", 70, later)]));
++			now += 60_000;
++			expect(await used()).toEqual([70, 60]);
++		} finally {
++			clock.mockRestore();
++		}
++	});
++
+ 	test("fetchUsageReports keeps a broker failure null even when a client overlay exists", async () => {
+ 		const { store, fetchUsage } = offlineStore();
+ 		fetchUsage.mockRejectedValue(new Error("broker offline"));
+diff --git a/packages/coding-agent/src/session/claude-auto-reset.ts b/packages/coding-agent/src/session/claude-auto-reset.ts
+index 06786b70..f2e90db0 100644
+--- a/packages/coding-agent/src/session/claude-auto-reset.ts
++++ b/packages/coding-agent/src/session/claude-auto-reset.ts
+@@ -30,6 +30,8 @@ const FIVE_HOUR_LIMIT_ID = "anthropic:5h";
+ const FABLE_LIMIT_ID = "anthropic:7d:fable";
+ const WEEKLY_LIMIT_ID = "anthropic:7d";
+ const EXTRA_USAGE_LIMIT_ID = "anthropic:extra";
++/** Oldest usage report the gateway's fill-first salvage acts on. */
++const SWEEP_REPORT_FRESHNESS_MS = 25 * 60_000;
+ const MAX_PLAUSIBLE_FIVE_HOUR_MS = 6 * 3_600_000;
+ const MAX_PLAUSIBLE_WEEKLY_MS = 8 * 24 * 3_600_000;
+ 
+@@ -444,7 +446,11 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
+ 			skip("no-report");
+ 			continue;
+ 		}
+-		if (input.nowMs - report.fetchedAt > REPORT_FRESHNESS_MS) {
++		// An idle account is polled every 15 minutes or so. Its window only fills until
++		// it resets, and the redeem checks the live offer, so a sweep may act on that.
++		const freshnessMs = input.settings.salvageFill ? SWEEP_REPORT_FRESHNESS_MS : REPORT_FRESHNESS_MS;
++		// In a reset's last minutes the salvage no longer waits for a fresher one.
++		if (!(imminent && input.settings.salvageFill) && input.nowMs - report.fetchedAt > freshnessMs) {
+ 			skip("stale-report");
+ 			continue;
+ 		}
+diff --git a/packages/coding-agent/test/claude-auto-reset.test.ts b/packages/coding-agent/test/claude-auto-reset.test.ts
+index 2232d433..5698266c 100644
+--- a/packages/coding-agent/test/claude-auto-reset.test.ts
++++ b/packages/coding-agent/test/claude-auto-reset.test.ts
+@@ -711,6 +711,15 @@ describe("planClaudeResetRedemptions: fill-first salvage", () => {
+ 		);
+ 	});
+ 
++	it("spends in the last minutes on usage too old to act on before them", () => {
++		const old = report({ fiveHourUsed: 0, weeklyUsed: 0.1, sonnetUsed: 0 });
++		old.fetchedAt -= HOUR;
++		const tooOld = fillSweep(0, 40 * HOUR, { reports: [old] });
++		expect(tooOld.actions).toEqual([]);
++		expect(tooOld.skipped).toMatchObject([{ reason: "stale-report" }]);
++		expect(fillSweep(0, URGENT_MS, { reports: [old] }).actions).toHaveLength(1);
++	});
++
+ 	it("spends for a full week whose extra usage budget is spent too", () => {
+ 		const full = report({ fiveHourUsed: 0, weeklyUsed: 1, sonnetUsed: 0 });
+ 		full.limits.push({
