@@ -171,7 +171,7 @@ index 0000000000000000000000000000000000000000..0e2498aeeeae650e5a665410b1a5be77
 +	spends: ResetPlanSpend[];
 +}
 diff --git a/packages/ai/src/auth-gateway/server.ts b/packages/ai/src/auth-gateway/server.ts
-index 0eac302c596471a2f2f4094d86c8365d829946ea..0609c6f285a0a6223b6fe66d02249316f9791c29 100644
+index 9026766578d6e1ab21f9a1a92d96f86ed4adddc8..b7b34e2725dc09092669a8d8d7f6f11143bd3229 100644
 --- a/packages/ai/src/auth-gateway/server.ts
 +++ b/packages/ai/src/auth-gateway/server.ts
 @@ -11,6 +11,8 @@
@@ -183,7 +183,7 @@ index 0eac302c596471a2f2f4094d86c8365d829946ea..0609c6f285a0a6223b6fe66d02249316
   *   GET  /v1/usage/requests                → recent chat requests: usage by session and client thread (request-log.ts)
   *   GET  /v1/credentials/check             → per-credential auth probe (diagnose 401s in a multi-account pool)
   *   GET  /v1/models                        → list known models from the registry
-@@ -44,6 +46,7 @@ import * as openaiResponses from "../providers/openai-responses-server";
+@@ -45,6 +47,7 @@ import * as openaiResponses from "../providers/openai-responses-server";
  import * as piNative from "../providers/pi-native-server";
  import { completeSimple, streamSimple } from "../stream";
  import type { ResolvedApiKey } from "../auth-retry";
@@ -191,7 +191,7 @@ index 0eac302c596471a2f2f4094d86c8365d829946ea..0609c6f285a0a6223b6fe66d02249316
  import type { Api, AssistantMessage, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "../types";
  import type { ClientUsageIdentity } from "../usage";
  import { deterministicUuid } from "../utils/deterministic-id";
-@@ -912,6 +915,32 @@ async function handleUsage(opts: AuthGatewayRouteOptions, signal: AbortSignal):
+@@ -914,6 +917,32 @@ async function handleUsage(opts: AuthGatewayRouteOptions, signal: AbortSignal):
  	return json(200, { generatedAt: Date.now(), reports: trimmed });
  }
  
@@ -224,7 +224,7 @@ index 0eac302c596471a2f2f4094d86c8365d829946ea..0609c6f285a0a6223b6fe66d02249316
  /**
   * Per-credential health probe surfaced on `GET /v1/credentials/check`. Tells
   * the caller exactly which row in their broker is producing 401s — the
-@@ -996,6 +1025,8 @@ const VIDEO_JOB_PATH = /^\/v1\/videos\/([^/]+)(\/content)?$/;
+@@ -998,6 +1027,8 @@ const VIDEO_JOB_PATH = /^\/v1\/videos\/([^/]+)(\/content)?$/;
  const LOGGABLE_PATHS: Record<string, true> = {
  	"/v1/tunnel": true,
  	"/v1/usage": true,
@@ -233,7 +233,7 @@ index 0eac302c596471a2f2f4094d86c8365d829946ea..0609c6f285a0a6223b6fe66d02249316
  	"/v1/usage/requests": true,
  	"/v1/credentials/check": true,
  	"/v1/pi/stream": true,
-@@ -1092,6 +1123,21 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
+@@ -1094,6 +1125,21 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
  				return await handleUsage(opts, req.signal);
  			}
  
@@ -1045,10 +1045,10 @@ index 0000000000000000000000000000000000000000..8203eb682b34246a51f1a471d6d8bc8e
 +	});
 +});
 diff --git a/packages/coding-agent/src/cli/auth-gateway-cli.ts b/packages/coding-agent/src/cli/auth-gateway-cli.ts
-index 820e07694a45cd4b56b1605edf111f4790a77170..7bfa958443dc21d2d0e02daf5d29d11280fc346c 100644
+index a1c00477eff62798eb848077c8aeab4d2d42cddd..ab0d9adbca88929ec7ff3e9859814a1f08567c26 100644
 --- a/packages/coding-agent/src/cli/auth-gateway-cli.ts
 +++ b/packages/coding-agent/src/cli/auth-gateway-cli.ts
-@@ -468,6 +468,10 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+@@ -470,6 +470,10 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
  		await rebuildCatalog();
  	}
  
@@ -1059,7 +1059,7 @@ index 820e07694a45cd4b56b1605edf111f4790a77170..7bfa958443dc21d2d0e02daf5d29d112
  	const handle = startAuthGateway({
  		storage,
  		bind,
-@@ -478,6 +482,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+@@ -480,6 +484,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
  		resolveModel: (id, options) => resolveGatewayModel(id, index, options, settings),
  		listModels: () => index.qualified.values(),
  		excludeProviders: new Set(cfgDisabledProviders.get(settings)),
@@ -1067,7 +1067,7 @@ index 820e07694a45cd4b56b1605edf111f4790a77170..7bfa958443dc21d2d0e02daf5d29d112
  		clients,
  	});
  	process.stdout.write(`auth-gateway listening on ${handle.url}\n`);
-@@ -493,9 +498,6 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+@@ -495,9 +500,6 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
  	}
  	process.stdout.write(`upstream broker: ${brokerConfig.url}\n`);
  

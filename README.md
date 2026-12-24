@@ -30,6 +30,7 @@ anything around that line without a conflict; when the line itself goes, the bui
 | [codex-reasoning](mods/packages/ai/src/mods/codex-reasoning.ts) | ai | Codex reasoning through the gateway |
 | [left-out-thinking](mods/packages/ai/src/mods/left-out-thinking.ts) | ai | Prompt caching keeps working when a client leaves out older thinking |
 | [usage](mods/packages/ai/src/mods/usage.ts) | ai | The gateway reports upstream usage and cost |
+| [openai-models](mods/packages/coding-agent/src/mods/openai-models.ts) | coding-agent | `openai/<id>` always means the Codex subscription |
 
 <!-- mods:end -->
 

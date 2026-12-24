@@ -1,0 +1,10 @@
+# Where omp's gateway command calls into our mods
+# (mods/packages/coding-agent/src/mods). See hooks/ai.toml for the format.
+
+# --- openai/* is Codex: mods/openai-models.ts ---
+
+[[hook]]
+file = "packages/coding-agent/src/cli/auth-gateway-cli.ts"
+in = "export function resolveGatewayModel("
+before = "const accepts = options?.accepts ?? (() => true);"
+add = "id = mods.servedModelId(id);"

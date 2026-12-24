@@ -24,10 +24,10 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  create mode 100644 packages/ai/test/auth-gateway-drain.test.ts
 
 diff --git a/packages/ai/src/auth-gateway/server.ts b/packages/ai/src/auth-gateway/server.ts
-index 0609c6f285a0a6223b6fe66d02249316f9791c29..1b8d9adfcd5152ae4a00ff99b93e17bfd6aa07ea 100644
+index b7b34e2725dc09092669a8d8d7f6f11143bd3229..46232b9cb0418c6413eeb2a68aef7cc11e2736d6 100644
 --- a/packages/ai/src/auth-gateway/server.ts
 +++ b/packages/ai/src/auth-gateway/server.ts
-@@ -1342,7 +1342,16 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
+@@ -1344,7 +1344,16 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
  		url: `http://${boundHost}:${boundPort}`,
  		port: boundPort,
  		hostname: boundHost,
@@ -186,10 +186,10 @@ index 0000000000000000000000000000000000000000..a480c53fd588b1952fa0eac6b6f381b0
 +	gateway.storage.close();
 +});
 diff --git a/packages/coding-agent/src/cli/auth-gateway-cli.ts b/packages/coding-agent/src/cli/auth-gateway-cli.ts
-index 7bfa958443dc21d2d0e02daf5d29d11280fc346c..4a336551b1bbe56666320bf9464a2d9cc9464b68 100644
+index ab0d9adbca88929ec7ff3e9859814a1f08567c26..9bd97bc43002a8ac47f4bf41bac8681e3b0ecbee 100644
 --- a/packages/coding-agent/src/cli/auth-gateway-cli.ts
 +++ b/packages/coding-agent/src/cli/auth-gateway-cli.ts
-@@ -40,7 +40,7 @@ import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+@@ -41,7 +41,7 @@ import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
  import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
  import { type GeneratedProvider, getBundledModels, getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
  import { modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -198,7 +198,7 @@ index 7bfa958443dc21d2d0e02daf5d29d11280fc346c..4a336551b1bbe56666320bf9464a2d9c
  import chalk from "@oh-my-pi/pi-utils/chalk";
  import { ModelRegistry } from "../config/model-registry";
  import { dropRegistrations } from "../config/provider-trial";
-@@ -255,6 +255,9 @@ function gatewayAccounts(storage: AuthStorage, settings: Settings): Set<string>
+@@ -256,6 +256,9 @@ function gatewayAccounts(storage: AuthStorage, settings: Settings): Set<string>
  	return accounts;
  }
  
@@ -208,7 +208,7 @@ index 7bfa958443dc21d2d0e02daf5d29d11280fc346c..4a336551b1bbe56666320bf9464a2d9c
  /**
   * One catalog rebuild's served models, indexed by the ids clients send. Built by
   * {@link indexModelsByRequestId}, read by {@link resolveGatewayModel} and `/v1/models`.
-@@ -549,18 +552,32 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+@@ -551,18 +554,32 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
  	}
  
  	const stopped = Promise.withResolvers<void>();

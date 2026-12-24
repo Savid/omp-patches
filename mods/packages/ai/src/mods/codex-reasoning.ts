@@ -37,8 +37,19 @@ function responsesReasoning(signature: string | undefined): { encrypted: unknown
 
 /**
  * Auth-gateway routes label each turn a client replays with the route's own
- * wire format and the `<provider>/<id>` the client requested, so a turn the
- * target produced through the gateway never counts as the same model's. A
+ * wire format and the model id the client requested, which may be a short name
+ * (`gpt-6-luna`, `openai/gpt-6-luna`, `@smol`). Name the model that serves the
+ * request instead, so {@link isGatewayReplay} knows the turn by any name.
+ */
+export function labelReplayedTurns(messages: Message[], requested: string, model: Model<Api>): void {
+	for (const message of messages) {
+		if (message.role === "assistant" && message.model === requested) message.model = `${model.provider}/${model.id}`;
+	}
+}
+
+/**
+ * A turn the target produced through the gateway never counts as the same
+ * model's, as it carries the route's wire format; {@link labelReplayedTurns}'
  * label naming the target marks one.
  */
 const isGatewayReplay = (turn: AssistantMessage, model: Model<Api>): boolean =>

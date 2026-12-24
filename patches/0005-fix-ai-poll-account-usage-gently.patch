@@ -170,10 +170,10 @@ index f51da47421885c72c5a2914a54bfd55575f585e7..bb4c1a1f6f5a2b6dbd35fcd126ddf9b1
  		return merged;
  	}
 diff --git a/packages/ai/src/auth-gateway/server.ts b/packages/ai/src/auth-gateway/server.ts
-index 7bb34b98c55f09376ffd57e2b38e1a0e2703d2a1..0eac302c596471a2f2f4094d86c8365d829946ea 100644
+index abe5bd16f5293ea3e6c5c42af76edb59e7c1deb1..9026766578d6e1ab21f9a1a92d96f86ed4adddc8 100644
 --- a/packages/ai/src/auth-gateway/server.ts
 +++ b/packages/ai/src/auth-gateway/server.ts
-@@ -451,6 +451,15 @@ interface GatewayTurn {
+@@ -452,6 +452,15 @@ interface GatewayTurn {
  async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
  	const { bootOpts, model, client, context, streamOpts, lease, controller, requestId, startedAt, peer, wire } = turn;
  	const aborted = (): Response => wire.errorResponse(499, "request_aborted", "client closed request");
