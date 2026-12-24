@@ -1,0 +1,41 @@
+name: Series
+description: omp with our mods, hooks and patches in ./upstream, on a newer omp when one is given.
+
+inputs:
+  bump:
+    description: The omp version to move to; empty to stay on the one in UPSTREAM.
+    default: ""
+outputs:
+  tree:
+    description: The hash of everything in ./upstream and the gateway's lockfile.
+    value: ${{ steps.apply.outputs.tree }}
+
+runs:
+  using: composite
+  steps:
+    - name: Move to the new omp
+      if: inputs.bump != ''
+      shell: bash
+      env:
+        VERSION: ${{ inputs.bump }}
+        MERGIRAF: https://codeberg.org/mergiraf/mergiraf/releases/download/v0.20.0/mergiraf_x86_64-unknown-linux-gnu.tar.gz
+        MERGIRAF_SHA256: 4341127da8d1da29eced669fbacc1e5d6e530115098de0b82cc9dc551a1acf37
+      run: |
+        echo "$VERSION" >UPSTREAM
+        (cd gateway && bun add --exact --ignore-scripts --lockfile-only "@oh-my-pi/pi-coding-agent@$VERSION")
+        # Optional: without it, a few more patches need a hand.
+        bin=$RUNNER_TEMP/mergiraf && mkdir -p "$bin"
+        if curl -fsSL --retry 3 -o "$bin/download.tgz" "$MERGIRAF" &&
+          echo "$MERGIRAF_SHA256  $bin/download.tgz" | sha256sum --check --quiet &&
+          tar -xzf "$bin/download.tgz" -C "$bin" mergiraf; then
+          echo "$bin" >>"$GITHUB_PATH"
+        else
+          echo "::warning::no Mergiraf: patches merge line by line"
+        fi
+    - name: Apply
+      id: apply
+      shell: bash
+      run: |
+        scripts/apply.sh
+        lock=$(sha256sum gateway/bun.lock | cut -d' ' -f1)
+        echo "tree=$(git -C upstream rev-parse 'HEAD^{tree}')-$lock" >>"$GITHUB_OUTPUT"

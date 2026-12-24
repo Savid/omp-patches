@@ -23,8 +23,12 @@ if [ -n "$(git -C "$dir" status --porcelain -- packages)" ]; then
 	exit 1
 fi
 
-rm -rf "$root/mods/packages"
 mapfile -t mods < <(git -C "$dir" ls-tree -r --name-only HEAD -- packages | grep -E '^packages/[^/]+/(src|test)/mods/')
+if [ ${#mods[@]} -eq 0 ]; then
+	echo "upstream has none of our mods: run scripts/apply.sh first" >&2
+	exit 1
+fi
+rm -rf "$root/mods/packages"
 for file in "${mods[@]}"; do
 	mkdir -p "$(dirname "$root/mods/$file")"
 	git -C "$dir" show "HEAD:$file" >"$root/mods/$file"
@@ -36,5 +40,7 @@ rm -f "$root"/patches/*.patch
 git -C "$dir" format-patch --quiet --full-index --no-numbered --zero-commit --no-signature \
 	--base="v$version" --output-directory "$root/patches" hooked..HEAD \
 	-- . ':(exclude)packages/*/src/mods/**' ':(exclude)packages/*/test/mods/**'
+# git's note of the commits below the series, which changes with every mod and hook.
+sed -i '/^prerequisite-patch-id: /d' "$root"/patches/*.patch
 python3 "$root/scripts/readme.py"
 echo "saved ${#mods[@]} mod files and $(find "$root/patches" -name "*.patch" | wc -l) patches against omp $version"

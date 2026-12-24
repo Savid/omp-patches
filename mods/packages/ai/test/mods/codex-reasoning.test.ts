@@ -4,6 +4,7 @@ import { parseRequest } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
 import {
 	buildTransformedCodexRequestBody,
 	convertCodexResponsesMessages,
+	openCodexCompactionEventStream,
 	streamOpenAICodexResponses,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { encodeStream, parseRequest as parseResponsesRequest } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
@@ -523,6 +524,27 @@ describe("Codex rejecting replayed reasoning", () => {
 		];
 		expect((await run(sessionContext(ownTurn))).stopReason).toBe("stop");
 		expect(sent).toEqual([["minted-by-acct-b"]]);
+	});
+
+	it("retries a compaction without the reasoning it is refused for", async () => {
+		const sent: unknown[][] = [];
+		const rejection = () =>
+			Response.json(
+				{ error: { message: "could not be verified", code: "invalid_encrypted_content" } },
+				{ status: 400 },
+			);
+		const body = await buildTransformedCodexRequestBody(model, sessionContext(), undefined);
+		const events = await openCodexCompactionEventStream(model, body as never, {
+			apiKey: codexToken("acct-b"),
+			fetch: codexBackend(rejection, sent),
+			isolateCompactionTransport: false,
+			responsesLite: false,
+		});
+		const types: unknown[] = [];
+		for await (const event of events) types.push(event.type);
+
+		expect(types).toContain("response.completed");
+		expect(sent).toEqual([[ENCRYPTED], []]);
 	});
 
 	it("retries without the reasoning when the stream reports it lacks its following item", async () => {

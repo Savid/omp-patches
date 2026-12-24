@@ -12,10 +12,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  packages: write
-  issues: write
-  id-token: write # keyless cosign signing (Sigstore, GitHub OIDC)
+  contents: read
 
 concurrency:
   group: release
@@ -25,17 +22,22 @@ env:
   IMAGE: ghcr.io/savid/omp
 
 jobs:
-  release:
+  plan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      bump: ${{ steps.plan.outputs.bump }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.5.0
-
+          persist-credentials: false
       - name: Plan
         id: plan
         env:
@@ -65,42 +67,73 @@ jobs:
           } >>"$GITHUB_OUTPUT"
           echo "releasing omp $version as v$version-r$revision (moved: $bump)"
 
-      - name: Move to the new omp
-        if: steps.plan.outputs.bump == 'true'
-        env:
-          VERSION: ${{ steps.plan.outputs.version }}
-        run: |
-          echo "$VERSION" >UPSTREAM
-          (cd gateway && bun add --exact "@oh-my-pi/pi-coding-agent@$VERSION")
-      # Optional: without it, a few more patches need a hand.
-      - name: Mergiraf
-        if: steps.plan.outputs.bump == 'true'
-        continue-on-error: true
-        run: |
-          curl -fsSL --retry 3 -o mergiraf.tgz \
-            https://codeberg.org/mergiraf/mergiraf/releases/download/v0.20.0/mergiraf_x86_64-unknown-linux-gnu.tar.gz
-          echo "4341127da8d1da29eced669fbacc1e5d6e530115098de0b82cc9dc551a1acf37  mergiraf.tgz" | sha256sum --check --quiet
-          tar -xzf mergiraf.tgz -C /usr/local/bin mergiraf && rm mergiraf.tgz
-      - name: Apply
-        if: steps.plan.outputs.release == 'true'
-        run: scripts/apply.sh
+  # Runs omp's own scripts and tests, so it can write nowhere and sign nothing.
+  test:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      tree: ${{ steps.series.outputs.tree }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - uses: ./.github/actions/series
+        id: series
+        with:
+          bump: ${{ needs.plan.outputs.bump == 'true' && needs.plan.outputs.version || '' }}
       - name: Test
-        if: steps.plan.outputs.release == 'true'
         run: scripts/test.sh
+      - name: Build
+        run: scripts/build.sh
+
+  # Makes the same series again and publishes it, running none of omp's code
+  # outside the image build. No caches: the test job could have written them.
+  publish:
+    needs: [plan, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+      issues: write
+      id-token: write # keyless cosign signing (Sigstore, GitHub OIDC)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+          no-cache: true
+      - uses: ./.github/actions/series
+        id: series
+        with:
+          bump: ${{ needs.plan.outputs.bump == 'true' && needs.plan.outputs.version || '' }}
+      - name: Same as tested
+        env:
+          TESTED: ${{ needs.test.outputs.tree }}
+          HERE: ${{ steps.series.outputs.tree }}
+        run: |
+          if [ -z "$TESTED" ] || [ "$TESTED" != "$HERE" ]; then
+            echo "tested ${TESTED:-nothing}, but this is $HERE" >&2; exit 1
+          fi
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: steps.plan.outputs.release == 'true'
+        with:
+          cache-binary: false
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        if: steps.plan.outputs.release == 'true'
         with:
           cosign-release: v3.1.6
-      - name: Build
-        if: steps.plan.outputs.release == 'true'
-        run: scripts/build.sh "$IMAGE:${{ steps.plan.outputs.tag }}"
 
       - name: Commit the move
-        if: steps.plan.outputs.bump == 'true'
+        if: needs.plan.outputs.bump == 'true'
         env:
-          VERSION: ${{ steps.plan.outputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -111,11 +144,10 @@ jobs:
           git push origin HEAD:master
 
       - name: Publish
-        if: steps.plan.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.plan.outputs.tag }}
-          VERSION: ${{ steps.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           git tag "$TAG" && git push origin "$TAG"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
@@ -141,11 +173,19 @@ jobs:
             gh issue close "$issue" --comment "Released as $TAG."
           done
 
+  report:
+    needs: [plan, test, publish]
+    if: failure() && needs.plan.outputs.bump == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
       - name: Report
-        if: failure() && steps.plan.outputs.bump == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.plan.outputs.version }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.plan.outputs.version }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           title="Patches fail on omp $VERSION"

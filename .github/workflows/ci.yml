@@ -25,8 +25,7 @@ jobs:
           bun-version: 1.5.0
       - name: Patch list
         run: python3 scripts/readme.py --check
-      - name: Apply
-        run: scripts/apply.sh
+      - uses: ./.github/actions/series
       - name: Save gives back what was applied
         run: scripts/save.sh && git diff --exit-code
       - name: Test
