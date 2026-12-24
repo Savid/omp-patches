@@ -23,9 +23,9 @@ runs:
       run: |
         echo "$VERSION" >UPSTREAM
         (cd gateway && bun add --exact --ignore-scripts --lockfile-only "@oh-my-pi/pi-coding-agent@$VERSION")
-        # Optional: without it, a few more patches need a hand.
+        # Without it, patches that touch the same lines as omp need a hand.
         bin=$RUNNER_TEMP/mergiraf && mkdir -p "$bin"
-        if curl -fsSL --retry 3 -o "$bin/download.tgz" "$MERGIRAF" &&
+        if curl -fsSL --retry 5 --retry-all-errors -o "$bin/download.tgz" "$MERGIRAF" &&
           echo "$MERGIRAF_SHA256  $bin/download.tgz" | sha256sum --check --quiet &&
           tar -xzf "$bin/download.tgz" -C "$bin" mergiraf; then
           echo "$bin" >>"$GITHUB_PATH"

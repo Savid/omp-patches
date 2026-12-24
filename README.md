@@ -82,5 +82,6 @@ header comment whose first sentence says what it does, export it from `index.ts`
 call it as `mods.<function>(…)` from a hook in `hooks/*.toml` (`scripts/hooks.py` adds the import) and apply again.
 
 When a new omp breaks something, `scripts/apply.sh <version>` says what: a hook to point at new code, or a patch to
-resolve and `git -C upstream cherry-pick --continue`. Then set `UPSTREAM` and the pin in `gateway/package.json`, test
-and save. With [Mergiraf](https://mergiraf.org) on the `PATH`, as in CI, more patches merge by themselves.
+resolve and `git -C upstream cherry-pick --continue`. Then set `UPSTREAM`, run
+`(cd gateway && bun add --exact @oh-my-pi/pi-coding-agent@<version>)`, test and save. Have
+[Mergiraf](https://mergiraf.org) on the `PATH`, as in CI: more patches merge by themselves.

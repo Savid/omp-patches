@@ -14,6 +14,14 @@ if [ -d "$dir/.git/rebase-apply" ] || [ -d "$dir/.git/sequencer" ] || [ -f "$dir
 	echo "upstream has patches still to apply: finish with \`git -C upstream cherry-pick --continue\` first" >&2
 	exit 1
 fi
+if ! git -C "$dir" rev-parse --quiet --verify hooked >/dev/null 2>&1; then
+	echo "upstream holds no applied series: run scripts/apply.sh first" >&2
+	exit 1
+fi
+if [ "$(git -C "$dir" rev-parse --quiet --verify "v$version^{commit}")" != "$(git -C "$dir" rev-parse hooked~1)" ]; then
+	echo "upstream is not on omp $version: set UPSTREAM to the version you applied" >&2
+	exit 1
+fi
 if ! git -C "$dir" merge-base --is-ancestor hooked HEAD; then
 	echo "upstream's \"mods and hooks\" commit was changed: edit hooks/*.toml, or make it a commit of its own" >&2
 	exit 1
@@ -34,13 +42,16 @@ for file in "${mods[@]}"; do
 	git -C "$dir" show "HEAD:$file" >"$root/mods/$file"
 done
 
-rm -f "$root"/patches/*.patch
+patches=$(mktemp -d)
 # Unnumbered subjects and a zero From line, so a patch file only changes when
 # its own change does; full hashes, since short ones grow with the clone.
 git -C "$dir" format-patch --quiet --full-index --no-numbered --zero-commit --no-signature \
-	--base="v$version" --output-directory "$root/patches" hooked..HEAD \
+	--base="v$version" --output-directory "$patches" hooked..HEAD \
 	-- . ':(exclude)packages/*/src/mods/**' ':(exclude)packages/*/test/mods/**'
 # git's note of the commits below the series, which changes with every mod and hook.
-sed -i '/^prerequisite-patch-id: /d' "$root"/patches/*.patch
+find "$patches" -name '*.patch' -exec sed -i '/^prerequisite-patch-id: /d' {} +
+mkdir -p "$root/patches"
+rm -f "$root"/patches/*.patch
+find "$patches" -name '*.patch' -exec mv -t "$root/patches" {} +
 python3 "$root/scripts/readme.py"
 echo "saved ${#mods[@]} mod files and $(find "$root/patches" -name "*.patch" | wc -l) patches against omp $version"
