@@ -52,7 +52,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  10 files changed, 614 insertions(+), 53 deletions(-)
 
 diff --git a/packages/ai/src/auth-broker/remote-store.ts b/packages/ai/src/auth-broker/remote-store.ts
-index f51da47421885c72c5a2914a54bfd55575f585e7..bb4c1a1f6f5a2b6dbd35fcd126ddf9b116d8670b 100644
+index 7b7a8998b7477a80d9538ad49453f59ba5a671c6..0a41e147994e6fa2d9a742f8a06fd37164e946a2 100644
 --- a/packages/ai/src/auth-broker/remote-store.ts
 +++ b/packages/ai/src/auth-broker/remote-store.ts
 @@ -122,6 +122,12 @@ function isCredentialInAccountPool(
@@ -105,7 +105,7 @@ index f51da47421885c72c5a2914a54bfd55575f585e7..bb4c1a1f6f5a2b6dbd35fcd126ddf9b1
  	#backgroundAbort = new AbortController();
  	readonly #backgroundIdleMs: number;
  	/** Last foreground store use; background sync parks `#backgroundIdleMs` after this. */
-@@ -1506,8 +1533,10 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
+@@ -1516,8 +1543,10 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
  		const visibleReports = reports ? this.#filterUsageReports(reports) : null;
  		const matched = visibleReports ? matchUsageReport(visibleReports, provider, credential) : null;
  		const overlay = this.#getActiveUsageOverlay(provider, credential);
@@ -118,7 +118,7 @@ index f51da47421885c72c5a2914a54bfd55575f585e7..bb4c1a1f6f5a2b6dbd35fcd126ddf9b1
  	}
  
  	/**
-@@ -1554,16 +1583,21 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
+@@ -1564,16 +1593,21 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
  		const key = usageOverlayKey(provider, credential);
  		if (!key) return false;
  		const activeOverlay = this.#getActiveUsageOverlay(provider, credential);
@@ -143,7 +143,7 @@ index f51da47421885c72c5a2914a54bfd55575f585e7..bb4c1a1f6f5a2b6dbd35fcd126ddf9b1
  			this.#usageOverlays.delete(key);
  			return undefined;
  		}
-@@ -1571,18 +1605,20 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
+@@ -1581,18 +1615,20 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
  	}
  
  	#applyUsageOverlays(reports: UsageReport[]): UsageReport[] {
@@ -190,10 +190,10 @@ index abe5bd16f5293ea3e6c5c42af76edb59e7c1deb1..9026766578d6e1ab21f9a1a92d96f86e
  	logger.info("auth-gateway request", {
  		requestId,
 diff --git a/packages/ai/src/auth/usage-cache.ts b/packages/ai/src/auth/usage-cache.ts
-index 5e4daef39859c29892f009de95ba71357d6cc338..1962458c96247f61254342558246bd7be43045cd 100644
+index 302d73e0b3611d283f967eeca7eff95c72ad6a31..6511f8ddd16a80b35c751b2f4df0b9ab61b88455 100644
 --- a/packages/ai/src/auth/usage-cache.ts
 +++ b/packages/ai/src/auth/usage-cache.ts
-@@ -88,7 +88,13 @@ function withoutRawPayload(value: unknown): unknown {
+@@ -90,7 +90,13 @@ function withoutRawPayload(value: unknown): unknown {
   * claim was sent cannot reflect it, so a tie counts as pre-spend.
   */
  function withoutSpentReset(report: UsageReport, { cleared, spentAt }: SpentReset): UsageReport | null {
@@ -209,7 +209,7 @@ index 5e4daef39859c29892f009de95ba71357d6cc338..1962458c96247f61254342558246bd7b
  	const { resetCredits: _spent, ...rest } = report;
  	return { ...rest, limits: report.limits.filter(limit => !cleared.includes(limit.id)) };
 diff --git a/packages/ai/src/auth/usage.ts b/packages/ai/src/auth/usage.ts
-index 3323faa0dd510e969d02d2076439d3e49608492f..3f0c89b816eccac72ad69569d8cdeeaa723393ea 100644
+index b3a3bd8b9ea89e4d723a06a382586b2b6f92f775..55da2593bb9d56905bea50e09020acf3d2de3b3d 100644
 --- a/packages/ai/src/auth/usage.ts
 +++ b/packages/ai/src/auth/usage.ts
 @@ -59,6 +59,11 @@ import {
@@ -256,7 +256,7 @@ index 3323faa0dd510e969d02d2076439d3e49608492f..3f0c89b816eccac72ad69569d8cdeeaa
  	): Promise<UsageReport | null> {
  		const timeoutMs = options.timeoutMs;
  		const cacheKey = this.#deps.cache.reportKey(request);
-@@ -606,6 +624,13 @@ export class UsageService implements UsageApi {
+@@ -611,6 +629,13 @@ export class UsageService implements UsageApi {
  		const refreshEpoch = this.#deps.cache.refreshEpoch(request.provider);
  		const recoveryEpoch = this.#deps.cache.recoveryEpoch(request.provider);
  		const promise = (async () => {
@@ -270,7 +270,7 @@ index 3323faa0dd510e969d02d2076439d3e49608492f..3f0c89b816eccac72ad69569d8cdeeaa
  			const result = await this.#fetchUsageUncached(request, timeoutMs);
  			// Block marks bump the generation too: a report racing a fresh 429 may
  			// predate it, so it answers this probe but is neither cached nor used
-@@ -1160,7 +1185,11 @@ export class UsageService implements UsageApi {
+@@ -1166,7 +1191,11 @@ export class UsageService implements UsageApi {
  	}
  
  	/**
@@ -283,7 +283,7 @@ index 3323faa0dd510e969d02d2076439d3e49608492f..3f0c89b816eccac72ad69569d8cdeeaa
  	 * manually invalidated provider probes accounts one at a time.
  	 */
  	#fetchUsageRequests(
-@@ -1168,23 +1197,33 @@ export class UsageService implements UsageApi {
+@@ -1174,23 +1203,33 @@ export class UsageService implements UsageApi {
  		serializedProviders: ReadonlySet<Provider>,
  		background: boolean | undefined,
  	): Promise<Array<UsageReport | null>> {
@@ -642,7 +642,7 @@ index 1bfda7367e90d9596fd406ff2768e862459395c6..74a2b6ee5fcd05eccd3c09c85ab31d85
 +	}
 +});
 diff --git a/packages/ai/test/auth-storage-usage-cache.test.ts b/packages/ai/test/auth-storage-usage-cache.test.ts
-index f1c98969449c5e5a9a8209e4aa740710ac7210ce..55f479b48f24f081849cabc32c1a632c1a8c7a88 100644
+index 85ba845c1560b5e89590ef589d57636cd1a8654f..6665f8d6440448d56e265b8bb72754629c07c863 100644
 --- a/packages/ai/test/auth-storage-usage-cache.test.ts
 +++ b/packages/ai/test/auth-storage-usage-cache.test.ts
 @@ -117,6 +117,7 @@ function apiKeyRow(id: number, provider: string, key: string): StoredAuthCredent

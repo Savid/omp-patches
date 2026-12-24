@@ -46,10 +46,10 @@ index b7b34e2725dc09092669a8d8d7f6f11143bd3229..46232b9cb0418c6413eeb2a68aef7cc1
  			server.stop(true);
  			// Drain after the listener is down: the retained provider states own
 diff --git a/packages/ai/src/auth-gateway/tunnel.ts b/packages/ai/src/auth-gateway/tunnel.ts
-index 0422bd00c6f26fb51556665d0c91aec3a60c8765..f03b6ab5ebf694a9dafc41332d22b78dddc7b459 100644
+index af58f31816dc2e23056e4d2c6db3fa00e2fd6e2c..688f977350a5ee2c69c8fef7455321bf95f8c982 100644
 --- a/packages/ai/src/auth-gateway/tunnel.ts
 +++ b/packages/ai/src/auth-gateway/tunnel.ts
-@@ -143,6 +143,13 @@ export class AuthGatewayTunnel {
+@@ -149,6 +149,13 @@ export class AuthGatewayTunnel {
  		};
  	}
  

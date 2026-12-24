@@ -777,7 +777,7 @@ index 78ce91d3ad7984b843e7bd1aca5e69db4d7437ec..a7bc3638bd3a3d06e214e58f26714523
  	 * Get the OAuth account identity for a provider, preferring the credential that
  	 * is session-sticky for `sessionId`. This is a read-only lookup for display and
 diff --git a/packages/ai/src/auth/usage.ts b/packages/ai/src/auth/usage.ts
-index 3f0c89b816eccac72ad69569d8cdeeaa723393ea..752b035e19933b56e6ee758ad5bd1b9cea1104f2 100644
+index 55da2593bb9d56905bea50e09020acf3d2de3b3d..56b018252f2c956237fa34a6c81c2ce7ffa35b49 100644
 --- a/packages/ai/src/auth/usage.ts
 +++ b/packages/ai/src/auth/usage.ts
 @@ -124,6 +124,8 @@ export interface KnownUsageOptions {
@@ -789,7 +789,7 @@ index 3f0c89b816eccac72ad69569d8cdeeaa723393ea..752b035e19933b56e6ee758ad5bd1b9c
  }
  
  /** Dependencies for usage fetching and cache coordination; supplied by AuthStorage. */
-@@ -1083,13 +1085,17 @@ export class UsageService implements UsageApi {
+@@ -1089,13 +1091,17 @@ export class UsageService implements UsageApi {
  		let refresh: Promise<UsageReport | null>;
  		if (this.#storeCoversUsage(provider, credential)) {
  			lastKnown = () => this.#deps.store.knownUsageReport?.(provider, credential) ?? null;
