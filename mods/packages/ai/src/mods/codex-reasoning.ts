@@ -37,9 +37,23 @@ function responsesReasoning(signature: string | undefined): { encrypted: unknown
 
 /**
  * Auth-gateway routes label each turn a client replays with the route's own
- * wire format and the `<provider>/<id>` the client requested, so a turn the
- * target produced through the gateway never counts as the same model's. A
- * label naming the target marks one.
+ * wire format and the model id the client requested, which may be a short name
+ * (`gpt-6-luna`, `openai/gpt-6-luna`, `@smol`). For a Codex target, name the
+ * model that serves the request instead, so {@link isGatewayReplay} knows the
+ * turn by any name. Other targets keep the label: on the Messages route a bare
+ * Claude id is what makes a turn count as Claude's own.
+ */
+export function labelReplayedTurns(messages: Message[], requested: string, model: Model<Api>): void {
+	if (model.api !== "openai-codex-responses") return;
+	for (const message of messages) {
+		if (message.role === "assistant" && message.model === requested) message.model = `${model.provider}/${model.id}`;
+	}
+}
+
+/**
+ * True for a turn the target produced through the gateway. It may not count as
+ * the same model's, as it carries the route's wire format, but its label is the
+ * target's `<provider>/<id>`.
  */
 const isGatewayReplay = (turn: AssistantMessage, model: Model<Api>): boolean =>
 	turn.model === `${model.provider}/${model.id}`;

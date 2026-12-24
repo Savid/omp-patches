@@ -11,6 +11,7 @@ import { createAuthGatewayRouter } from "@oh-my-pi/pi-ai/auth-gateway";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import type { Api, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { createCodexModel } from "../helpers";
 
 const MESSAGES = [{ role: "user", content: "hi" }];
 const ROUTES: ReadonlyArray<readonly [path: string, body: Record<string, unknown>]> = [
@@ -90,6 +91,28 @@ const ANTHROPIC = sse(
 	true,
 );
 
+const CODEX = sse([
+	{
+		type: "response.output_item.added",
+		output_index: 0,
+		item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
+	},
+	{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
+	{ type: "response.output_text.delta", delta: "ok" },
+	{
+		type: "response.output_item.done",
+		output_index: 0,
+		item: {
+			type: "message",
+			id: "msg_1",
+			role: "assistant",
+			status: "completed",
+			content: [{ type: "output_text", text: "ok" }],
+		},
+	},
+	{ type: "response.completed", response: { status: "completed", usage: { input_tokens: 1, output_tokens: 1 } } },
+]);
+
 describe("auth-gateway answers, through its router", () => {
 	let dir: string;
 	let storage: AuthStorage;
@@ -106,14 +129,20 @@ describe("auth-gateway answers, through its router", () => {
 		await fs.rm(dir, { recursive: true, force: true });
 	});
 
-	async function answer(target: Model<Api>, upstream: FetchImpl, route: string, body: object): Promise<string> {
+	async function answer(
+		target: Model<Api>,
+		upstream: FetchImpl,
+		route: string,
+		body: object,
+		requested = `${target.provider}/${target.id}`,
+	): Promise<string> {
 		const router = createAuthGatewayRouter({ storage, resolveModel: () => target, fetch: upstream });
 		try {
 			const response = await router.route(
 				new Request(`http://gateway${route}`, {
 					method: "POST",
 					headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
-					body: JSON.stringify({ model: `${target.provider}/${target.id}`, ...body }),
+					body: JSON.stringify({ model: requested, ...body }),
 				}),
 				"test",
 			);
@@ -139,6 +168,58 @@ describe("auth-gateway answers, through its router", () => {
 			const target = model("anthropic-messages", "anthropic", "claude-sonnet-4-5", "https://api.anthropic.com");
 			const text = await answer(target, ANTHROPIC, "/v1/chat/completions", { messages: MESSAGES, stream });
 			expect(text).toContain('"reasoning_details":[{"type":"reasoning.text","text":"plan","signature":"sig-1"');
+		});
+	}
+
+	// The turn a client replays carries the name it asked for, which is not always the model's own.
+	for (const requested of ["openai-codex/gpt-6-luna", "openai/gpt-6-luna", "gpt-6-luna", "@smol"]) {
+		it(`Codex gets its own reasoning back from a client that calls it ${requested}`, async () => {
+			const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "acct-a" } };
+			storage.keys.setRuntime("openai-codex", `h.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.s`);
+			const sent: Array<{ encrypted_content?: string }> = [];
+			const upstream = (async (_url: unknown, init?: RequestInit) => {
+				const body = (await new Response(init?.body).json()) as { input: typeof sent };
+				sent.push(...body.input);
+				return CODEX(_url as string, init);
+			}) as unknown as FetchImpl;
+			const reasoning = { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "opaque" };
+			await answer(
+				createCodexModel("gpt-6-luna", { preferWebsockets: false }),
+				upstream,
+				"/v1/responses",
+				{
+					input: [
+						{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] },
+						reasoning,
+						{ type: "function_call", call_id: "call_1", name: "look", arguments: "{}" },
+						{ type: "function_call_output", call_id: "call_1", output: "stairs" },
+					],
+				},
+				requested,
+			);
+			expect(sent.flatMap(item => item.encrypted_content ?? [])).toEqual(["opaque"]);
+		});
+	}
+
+	for (const requested of ["claude-sonnet-4-5", "anthropic/claude-sonnet-4-5"]) {
+		it(`Claude is not sent its unsigned thinking as text by a client that calls it ${requested}`, async () => {
+			let sent = "";
+			const upstream = (async (url: string, init?: RequestInit) => {
+				sent = await new Response(init?.body).text();
+				return ANTHROPIC(url, init);
+			}) as unknown as FetchImpl;
+			const turn = {
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: "plan B", signature: "" },
+					{ type: "text", text: "yes" },
+				],
+			};
+			const target = model("anthropic-messages", "anthropic", "claude-sonnet-4-5", "https://api.anthropic.com");
+			const body = { max_tokens: 100, messages: [...MESSAGES, turn, { role: "user", content: "go on" }] };
+			await answer(target, upstream, "/v1/messages", body, requested);
+			expect(sent).toContain('"yes"');
+			expect(sent).not.toContain("plan B");
 		});
 	}
 });

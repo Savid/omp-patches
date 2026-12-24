@@ -103,6 +103,12 @@ for (const delta of mods.reasoningDetails(event.message))
 # --- Codex reasoning: mods/codex-reasoning.ts ---
 
 [[hook]]
+file = "packages/ai/src/auth-gateway/server.ts"
+in = "async function handleFormatEndpoint("
+after = "parsed = route.module.parseRequest(body, req.headers);"
+add = "mods.labelReplayedTurns(parsed.context.messages, modelId, model);"
+
+[[hook]]
 file = "packages/ai/src/providers/transform-messages.ts"
 before = "if (isSameModel && sanitized.thinkingSignature) return sanitized;"
 add = "if (mods.replaysNatively(sanitized, assistantMsg, model)) return sanitized;"

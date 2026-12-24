@@ -18,6 +18,7 @@ suites=(
 	"packages/ai/test/anthropic-message-thread*.test.ts"
 	"packages/coding-agent/test/*auto-reset*.test.ts"
 	"packages/coding-agent/test/auth-gateway*.test.ts"
+	"packages/coding-agent/test/cli/auth-gateway*.test.ts"
 )
 
 cd "$dir"

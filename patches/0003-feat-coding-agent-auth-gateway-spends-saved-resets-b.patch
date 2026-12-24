@@ -151,10 +151,10 @@ index b5e5246ba210cf8bebb0670179f8d9264dd6b5f6..27edf7209c28560ee1b5550ef1a7c99b
  		const f = await fixture();
  		f.state.nextGrant = "new-offer";
 diff --git a/packages/coding-agent/src/cli/auth-gateway-cli.ts b/packages/coding-agent/src/cli/auth-gateway-cli.ts
-index 7340219d509c1d9d551131108b279250a12e8b43..820e07694a45cd4b56b1605edf111f4790a77170 100644
+index 2adef5825665de290399ba4c165096696d73ea51..524f2df805c04ea4de50605d4dbe7f9bb12c4ace 100644
 --- a/packages/coding-agent/src/cli/auth-gateway-cli.ts
 +++ b/packages/coding-agent/src/cli/auth-gateway-cli.ts
-@@ -56,6 +56,7 @@ import {
+@@ -57,6 +57,7 @@ import {
  	resolveAuthBrokerConfig,
  	resolveEffectiveSettings,
  } from "../session/auth-broker-config";
@@ -162,7 +162,7 @@ index 7340219d509c1d9d551131108b279250a12e8b43..820e07694a45cd4b56b1605edf111f47
  import { GATEWAY_MODEL_KINDS, runAuthGatewayStdio } from "./auth-gateway-stdio";
  import { type AuthServiceExtensionFlags, authServiceExtensionDiscovery } from "./auth-service-extensions";
  import { untilShutdownSignal } from "./shutdown-signal";
-@@ -117,13 +118,13 @@ async function fetchBrokerSnapshot(client: AuthBrokerClient): Promise<SnapshotRe
+@@ -118,13 +119,13 @@ async function fetchBrokerSnapshot(client: AuthBrokerClient): Promise<SnapshotRe
   */
  async function openGatewayAuthStorage(
  	brokerConfig: AuthBrokerClientConfig,
@@ -178,7 +178,7 @@ index 7340219d509c1d9d551131108b279250a12e8b43..820e07694a45cd4b56b1605edf111f47
  }
  
  /**
-@@ -416,7 +417,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+@@ -418,7 +419,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
  		}
  	}
  
@@ -187,7 +187,7 @@ index 7340219d509c1d9d551131108b279250a12e8b43..820e07694a45cd4b56b1605edf111f47
  	await storage.credentials.reload();
  
  	// Build the model resolver + catalog from the ModelRegistry — the same
-@@ -492,6 +493,13 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+@@ -494,6 +495,13 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
  	}
  	process.stdout.write(`upstream broker: ${brokerConfig.url}\n`);
  
@@ -201,7 +201,7 @@ index 7340219d509c1d9d551131108b279250a12e8b43..820e07694a45cd4b56b1605edf111f47
  	// `serve` is long-lived: rebuild the catalog periodically so models
  	// discovered after boot (for providers we already hold credentials for)
  	// become routable without a restart. A failed rebuild keeps serving the
-@@ -547,6 +555,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+@@ -549,6 +557,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
  		clearInterval(catalogRefresh);
  		clearInterval(credentialSync);
  		clearInterval(clientsReload);
