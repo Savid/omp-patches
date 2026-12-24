@@ -40,7 +40,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 packages/ai/test/auth-lapsing-reset-drain.test.ts
 
 diff --git a/packages/ai/src/auth/select.ts b/packages/ai/src/auth/select.ts
-index bf972461..a461191b 100644
+index bf972461c0de1e770cac4c5e852217e2f9764293..a461191ba17903b0772aaf39992738562ba06412 100644
 --- a/packages/ai/src/auth/select.ts
 +++ b/packages/ai/src/auth/select.ts
 @@ -42,6 +42,7 @@ import {
@@ -101,7 +101,7 @@ index bf972461..a461191b 100644
  			});
  		}
 diff --git a/packages/ai/src/auth/usage-report.ts b/packages/ai/src/auth/usage-report.ts
-index 300e9397..9832954e 100644
+index 300e939714726df21520e2a429d24815bbcd021a..9832954e2301057c1e996eae6f2a627e48b68214 100644
 --- a/packages/ai/src/auth/usage-report.ts
 +++ b/packages/ai/src/auth/usage-report.ts
 @@ -363,6 +363,77 @@ export function remainingUsageFraction(
@@ -211,7 +211,7 @@ index 300e9397..9832954e 100644
  	const remainingHours = Math.max(remainingMs, 60_000) / (60 * 60 * 1000);
 diff --git a/packages/ai/test/auth-lapsing-reset-drain.test.ts b/packages/ai/test/auth-lapsing-reset-drain.test.ts
 new file mode 100644
-index 00000000..77f2c036
+index 0000000000000000000000000000000000000000..77f2c036e995c3b509910f67efd76a13ce1b436c
 --- /dev/null
 +++ b/packages/ai/test/auth-lapsing-reset-drain.test.ts
 @@ -0,0 +1,140 @@

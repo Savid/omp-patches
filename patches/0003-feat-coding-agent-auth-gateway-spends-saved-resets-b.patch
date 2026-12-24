@@ -69,7 +69,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 packages/coding-agent/test/reset-salvage.test.ts
 
 diff --git a/packages/ai/src/auth/resets.ts b/packages/ai/src/auth/resets.ts
-index 1e3fb025..335d3369 100644
+index 1e3fb02539c209957ff32dc5da773f6962980fe6..335d3369d845fced0a1810f211b3cf499f501e9c 100644
 --- a/packages/ai/src/auth/resets.ts
 +++ b/packages/ai/src/auth/resets.ts
 @@ -1,6 +1,6 @@
@@ -111,7 +111,7 @@ index 1e3fb025..335d3369 100644
  			const pendingCreditId = pending?.creditId;
  			// The ambiguous claim's credit left the live offer: it was consumed or
 diff --git a/packages/ai/src/auth/types.ts b/packages/ai/src/auth/types.ts
-index 29a32b84..78ce91d3 100644
+index 29a32b84ece11797a6572861e444bd18ff4647a6..78ce91d3ad7984b843e7bd1aca5e69db4d7437ec 100644
 --- a/packages/ai/src/auth/types.ts
 +++ b/packages/ai/src/auth/types.ts
 @@ -885,6 +885,8 @@ export type ListResetCreditsOptions = {
@@ -124,7 +124,7 @@ index 29a32b84..78ce91d3 100644
  	signal?: AbortSignal;
  };
 diff --git a/packages/ai/test/auth-storage-claude-reset.test.ts b/packages/ai/test/auth-storage-claude-reset.test.ts
-index b5e5246b..27edf720 100644
+index b5e5246ba210cf8bebb0670179f8d9264dd6b5f6..27edf7209c28560ee1b5550ef1a7c99b2565f7f7 100644
 --- a/packages/ai/test/auth-storage-claude-reset.test.ts
 +++ b/packages/ai/test/auth-storage-claude-reset.test.ts
 @@ -261,6 +261,22 @@ describe("Claude saved reset account safety", () => {
@@ -151,18 +151,18 @@ index b5e5246b..27edf720 100644
  		const f = await fixture();
  		f.state.nextGrant = "new-offer";
 diff --git a/packages/coding-agent/src/cli/auth-gateway-cli.ts b/packages/coding-agent/src/cli/auth-gateway-cli.ts
-index 31c3df0b..8fe4ab91 100644
+index 7340219d509c1d9d551131108b279250a12e8b43..820e07694a45cd4b56b1605edf111f4790a77170 100644
 --- a/packages/coding-agent/src/cli/auth-gateway-cli.ts
 +++ b/packages/coding-agent/src/cli/auth-gateway-cli.ts
-@@ -53,6 +53,7 @@ import {
+@@ -56,6 +56,7 @@ import {
  	resolveAuthBrokerConfig,
  	resolveEffectiveSettings,
  } from "../session/auth-broker-config";
 +import { claudeSalvageFillFraction, resetSalvageProviders, startResetSalvage } from "../session/reset-salvage";
  import { GATEWAY_MODEL_KINDS, runAuthGatewayStdio } from "./auth-gateway-stdio";
+ import { type AuthServiceExtensionFlags, authServiceExtensionDiscovery } from "./auth-service-extensions";
  import { untilShutdownSignal } from "./shutdown-signal";
- import { ensureTokenFile, printTokenFile, readTokenFile } from "./token-file";
-@@ -112,13 +113,13 @@ async function fetchBrokerSnapshot(client: AuthBrokerClient): Promise<SnapshotRe
+@@ -117,13 +118,13 @@ async function fetchBrokerSnapshot(client: AuthBrokerClient): Promise<SnapshotRe
   */
  async function openGatewayAuthStorage(
  	brokerConfig: AuthBrokerClientConfig,
@@ -178,7 +178,7 @@ index 31c3df0b..8fe4ab91 100644
  }
  
  /**
-@@ -368,7 +369,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+@@ -416,7 +417,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
  		}
  	}
  
@@ -187,7 +187,7 @@ index 31c3df0b..8fe4ab91 100644
  	await storage.credentials.reload();
  
  	// Build the model resolver + catalog from the ModelRegistry — the same
-@@ -427,6 +428,13 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+@@ -492,6 +493,13 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
  	}
  	process.stdout.write(`upstream broker: ${brokerConfig.url}\n`);
  
@@ -201,7 +201,7 @@ index 31c3df0b..8fe4ab91 100644
  	// `serve` is long-lived: rebuild the catalog periodically so models
  	// discovered after boot (for providers we already hold credentials for)
  	// become routable without a restart. A failed rebuild keeps serving the
-@@ -478,6 +486,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+@@ -547,6 +555,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
  		clearInterval(catalogRefresh);
  		clearInterval(credentialSync);
  		clearInterval(clientsReload);
@@ -210,7 +210,7 @@ index 31c3df0b..8fe4ab91 100644
  		try {
  			await handle.close();
 diff --git a/packages/coding-agent/src/session/claude-auto-reset.ts b/packages/coding-agent/src/session/claude-auto-reset.ts
-index 6f32be56..06786b70 100644
+index 6f32be564385ab8abb7fcf45ec1a2e878c38560f..06786b70608be1b460a79686cb256604d87e6153 100644
 --- a/packages/coding-agent/src/session/claude-auto-reset.ts
 +++ b/packages/coding-agent/src/session/claude-auto-reset.ts
 @@ -9,6 +9,7 @@ import {
@@ -351,7 +351,7 @@ index 6f32be56..06786b70 100644
  			skip("window-disabled");
 diff --git a/packages/coding-agent/src/session/reset-salvage.ts b/packages/coding-agent/src/session/reset-salvage.ts
 new file mode 100644
-index 00000000..8f611b6e
+index 0000000000000000000000000000000000000000..8f611b6ec652c1efc8137b2b897e4b7361820aa9
 --- /dev/null
 +++ b/packages/coding-agent/src/session/reset-salvage.ts
 @@ -0,0 +1,349 @@
@@ -705,7 +705,7 @@ index 00000000..8f611b6e
 +	};
 +}
 diff --git a/packages/coding-agent/test/claude-auto-reset.test.ts b/packages/coding-agent/test/claude-auto-reset.test.ts
-index d29e7a99..2232d433 100644
+index d29e7a99c70be301a9c391f04289dcb9a4e3d36a..2232d433550ebb0673b3eec2a58409ed083f709c 100644
 --- a/packages/coding-agent/test/claude-auto-reset.test.ts
 +++ b/packages/coding-agent/test/claude-auto-reset.test.ts
 @@ -681,6 +681,117 @@ describe("planClaudeResetRedemptions: expiry salvage", () => {
@@ -828,7 +828,7 @@ index d29e7a99..2232d433 100644
  	const early = status({
 diff --git a/packages/coding-agent/test/reset-salvage.test.ts b/packages/coding-agent/test/reset-salvage.test.ts
 new file mode 100644
-index 00000000..a9d3ff02
+index 0000000000000000000000000000000000000000..a9d3ff028dc6f430a15021c3c49a7494749af1bf
 --- /dev/null
 +++ b/packages/coding-agent/test/reset-salvage.test.ts
 @@ -0,0 +1,282 @@

@@ -1,0 +1,6 @@
+# omp's own tests, where our mods change what they expect.
+
+[[hook]]
+file = "packages/ai/test/auth-gateway-anthropic-messages.test.ts"
+replace = 'expect(parsed.context.systemPrompt).toEqual(["You are X\n\nBe brief."]);'
+add = 'expect(parsed.context.systemPrompt).toEqual(["You are X", "Be brief."]);'

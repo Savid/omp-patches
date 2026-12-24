@@ -71,7 +71,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  create mode 100644 packages/coding-agent/src/session/reset-plan.ts
 
 diff --git a/packages/ai/src/auth-gateway/dispatch.ts b/packages/ai/src/auth-gateway/dispatch.ts
-index 87723dea..4abaf5ea 100644
+index 87723deadaa340be0023efd0d3cc55bcefdfee02..4abaf5eaec79bdc3f1399c90ca9431a109fad2a7 100644
 --- a/packages/ai/src/auth-gateway/dispatch.ts
 +++ b/packages/ai/src/auth-gateway/dispatch.ts
 @@ -28,6 +28,7 @@ import {
@@ -92,7 +92,7 @@ index 87723dea..4abaf5ea 100644
  	fetch?: FetchImpl;
  	/**
 diff --git a/packages/ai/src/auth-gateway/index.ts b/packages/ai/src/auth-gateway/index.ts
-index 8e0da608..f5c5fc49 100644
+index 8e0da6082c861b723e5b14510599812540aa3016..f5c5fc494f96ebaacffac80c8baa7a740d2929de 100644
 --- a/packages/ai/src/auth-gateway/index.ts
 +++ b/packages/ai/src/auth-gateway/index.ts
 @@ -2,6 +2,7 @@ export * from "./clients";
@@ -105,7 +105,7 @@ index 8e0da608..f5c5fc49 100644
  export * from "./tunnel";
 diff --git a/packages/ai/src/auth-gateway/reset-plan.ts b/packages/ai/src/auth-gateway/reset-plan.ts
 new file mode 100644
-index 00000000..0e2498ae
+index 0000000000000000000000000000000000000000..0e2498aeeeae650e5a665410b1a5be776e02eed7
 --- /dev/null
 +++ b/packages/ai/src/auth-gateway/reset-plan.ts
 @@ -0,0 +1,61 @@
@@ -171,7 +171,7 @@ index 00000000..0e2498ae
 +	spends: ResetPlanSpend[];
 +}
 diff --git a/packages/ai/src/auth-gateway/server.ts b/packages/ai/src/auth-gateway/server.ts
-index 0eac302c..0609c6f2 100644
+index 0eac302c596471a2f2f4094d86c8365d829946ea..0609c6f285a0a6223b6fe66d02249316f9791c29 100644
 --- a/packages/ai/src/auth-gateway/server.ts
 +++ b/packages/ai/src/auth-gateway/server.ts
 @@ -11,6 +11,8 @@
@@ -256,7 +256,7 @@ index 0eac302c..0609c6f2 100644
  			// client's traffic, so a scoped client cannot read it.
  			if (req.method === "GET" && pathname === "/v1/usage/requests") {
 diff --git a/packages/ai/src/auth/oauth.ts b/packages/ai/src/auth/oauth.ts
-index ddaee6b4..319669ad 100644
+index ddaee6b4d1c12d4f4496735373137e1f37fac240..319669ad7aa404589e2aa17df33f4758a482b720 100644
 --- a/packages/ai/src/auth/oauth.ts
 +++ b/packages/ai/src/auth/oauth.ts
 @@ -23,6 +23,7 @@ import type {
@@ -280,7 +280,7 @@ index ddaee6b4..319669ad 100644
  	 * Resolve every stored OAuth credential for `provider` independently.
  	 *
 diff --git a/packages/ai/src/auth/rank.ts b/packages/ai/src/auth/rank.ts
-index 095d0ed3..e7adac07 100644
+index 095d0ed3f9f5dc7ef711ecec708adc17120e1b6b..e7adac072bd807b0a28e3ee3e397eaf06252afdd 100644
 --- a/packages/ai/src/auth/rank.ts
 +++ b/packages/ai/src/auth/rank.ts
 @@ -61,6 +61,8 @@ export type UsageRankedCandidate<T extends AuthCredential> = UsageCandidate<T> &
@@ -435,7 +435,7 @@ index 095d0ed3..e7adac07 100644
 +	}));
 +}
 diff --git a/packages/ai/src/auth/select.ts b/packages/ai/src/auth/select.ts
-index a461191b..828428c9 100644
+index a461191ba17903b0772aaf39992738562ba06412..828428c9aa012cdbf8c4e1f474bc146c34f9e1d7 100644
 --- a/packages/ai/src/auth/select.ts
 +++ b/packages/ai/src/auth/select.ts
 @@ -19,6 +19,7 @@ import {
@@ -695,7 +695,7 @@ index a461191b..828428c9 100644
  
  	/**
 diff --git a/packages/ai/src/auth/types.ts b/packages/ai/src/auth/types.ts
-index 78ce91d3..a7bc3638 100644
+index 78ce91d3ad7984b843e7bd1aca5e69db4d7437ec..a7bc3638bd3a3d06e214e58f2671452314c652aa 100644
 --- a/packages/ai/src/auth/types.ts
 +++ b/packages/ai/src/auth/types.ts
 @@ -1,5 +1,6 @@
@@ -777,7 +777,7 @@ index 78ce91d3..a7bc3638 100644
  	 * Get the OAuth account identity for a provider, preferring the credential that
  	 * is session-sticky for `sessionId`. This is a read-only lookup for display and
 diff --git a/packages/ai/src/auth/usage.ts b/packages/ai/src/auth/usage.ts
-index be523db6..e3adae3a 100644
+index 3f0c89b816eccac72ad69569d8cdeeaa723393ea..752b035e19933b56e6ee758ad5bd1b9cea1104f2 100644
 --- a/packages/ai/src/auth/usage.ts
 +++ b/packages/ai/src/auth/usage.ts
 @@ -124,6 +124,8 @@ export interface KnownUsageOptions {
@@ -789,7 +789,7 @@ index be523db6..e3adae3a 100644
  }
  
  /** Dependencies for usage fetching and cache coordination; supplied by AuthStorage. */
-@@ -1067,13 +1069,17 @@ export class UsageService implements UsageApi {
+@@ -1083,13 +1085,17 @@ export class UsageService implements UsageApi {
  		let refresh: Promise<UsageReport | null>;
  		if (this.#storeCoversUsage(provider, credential)) {
  			lastKnown = () => this.#deps.store.knownUsageReport?.(provider, credential) ?? null;
@@ -811,7 +811,7 @@ index be523db6..e3adae3a 100644
  			logger.debug("Background usage refresh failed", { provider, error: String(error) });
 diff --git a/packages/ai/test/auth-oauth-ranking.test.ts b/packages/ai/test/auth-oauth-ranking.test.ts
 new file mode 100644
-index 00000000..8203eb68
+index 0000000000000000000000000000000000000000..8203eb682b34246a51f1a471d6d8bc8efb302e80
 --- /dev/null
 +++ b/packages/ai/test/auth-oauth-ranking.test.ts
 @@ -0,0 +1,229 @@
@@ -1045,12 +1045,12 @@ index 00000000..8203eb68
 +	});
 +});
 diff --git a/packages/coding-agent/src/cli/auth-gateway-cli.ts b/packages/coding-agent/src/cli/auth-gateway-cli.ts
-index 8fe4ab91..9ecee4fd 100644
+index 820e07694a45cd4b56b1605edf111f4790a77170..7bfa958443dc21d2d0e02daf5d29d11280fc346c 100644
 --- a/packages/coding-agent/src/cli/auth-gateway-cli.ts
 +++ b/packages/coding-agent/src/cli/auth-gateway-cli.ts
-@@ -403,6 +403,10 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
- 	});
- 	await rebuildCatalog();
+@@ -468,6 +468,10 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+ 		await rebuildCatalog();
+ 	}
  
 +	// Spend saved resets about to expire unused, for the providers whose
 +	// `claudeResets.*` or `codexResets.*` consent says `yes`.
@@ -1059,7 +1059,7 @@ index 8fe4ab91..9ecee4fd 100644
  	const handle = startAuthGateway({
  		storage,
  		bind,
-@@ -413,6 +417,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+@@ -478,6 +482,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
  		resolveModel: (id, options) => resolveGatewayModel(id, index, options, settings),
  		listModels: () => index.qualified.values(),
  		excludeProviders: new Set(cfgDisabledProviders.get(settings)),
@@ -1067,7 +1067,7 @@ index 8fe4ab91..9ecee4fd 100644
  		clients,
  	});
  	process.stdout.write(`auth-gateway listening on ${handle.url}\n`);
-@@ -428,9 +433,6 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+@@ -493,9 +498,6 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
  	}
  	process.stdout.write(`upstream broker: ${brokerConfig.url}\n`);
  
@@ -1079,7 +1079,7 @@ index 8fe4ab91..9ecee4fd 100644
  	}
 diff --git a/packages/coding-agent/src/session/reset-plan.ts b/packages/coding-agent/src/session/reset-plan.ts
 new file mode 100644
-index 00000000..f9cb7acc
+index 0000000000000000000000000000000000000000..f9cb7accf8259e3217fdd9bbc1019d4fd4083c01
 --- /dev/null
 +++ b/packages/coding-agent/src/session/reset-plan.ts
 @@ -0,0 +1,102 @@
@@ -1186,7 +1186,7 @@ index 00000000..f9cb7acc
 +	});
 +}
 diff --git a/packages/coding-agent/src/session/reset-salvage.ts b/packages/coding-agent/src/session/reset-salvage.ts
-index 8f611b6e..880cb6d8 100644
+index 8f611b6ec652c1efc8137b2b897e4b7361820aa9..880cb6d8981d6e29b584043d51f4c62f9c8cd63c 100644
 --- a/packages/coding-agent/src/session/reset-salvage.ts
 +++ b/packages/coding-agent/src/session/reset-salvage.ts
 @@ -23,6 +23,7 @@ import type {
@@ -1335,7 +1335,7 @@ index 8f611b6e..880cb6d8 100644
  			clearTimeout(first);
  			clearInterval(timer);
 diff --git a/packages/coding-agent/src/thread/services/auth-protocol.ts b/packages/coding-agent/src/thread/services/auth-protocol.ts
-index 2a3c3557..6766e315 100644
+index 2a3c3557ed017400a44312769e69061b074014bd..6766e3151521a344e9e63ada8c62dad364f27e85 100644
 --- a/packages/coding-agent/src/thread/services/auth-protocol.ts
 +++ b/packages/coding-agent/src/thread/services/auth-protocol.ts
 @@ -51,6 +51,7 @@ import type {
@@ -1355,7 +1355,7 @@ index 2a3c3557..6766e315 100644
  		[id: number, signal?: AbortSignal, options?: OAuthRefreshByIdOptions],
  		AuthCredentialSnapshotEntry
 diff --git a/packages/coding-agent/src/thread/services/auth-remote.ts b/packages/coding-agent/src/thread/services/auth-remote.ts
-index e230a2d8..862119cf 100644
+index e230a2d88d5bcc94ae15ea7aa7b31ec31531fdfd..862119cfec3fc08a6177f3619f456e41f5256061 100644
 --- a/packages/coding-agent/src/thread/services/auth-remote.ts
 +++ b/packages/coding-agent/src/thread/services/auth-remote.ts
 @@ -303,6 +303,7 @@ class RemoteOAuth
@@ -1367,7 +1367,7 @@ index e230a2d8..862119cf 100644
  			signOut: "call",
  		},
 diff --git a/packages/coding-agent/src/thread/services/auth.ts b/packages/coding-agent/src/thread/services/auth.ts
-index c8c54c03..a9213e8f 100644
+index c8c54c03bf51854c57e5906e65d18647894bc222..a9213e8fb99af12143369fb56ebd32ca787e3b39 100644
 --- a/packages/coding-agent/src/thread/services/auth.ts
 +++ b/packages/coding-agent/src/thread/services/auth.ts
 @@ -246,6 +246,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
@@ -1379,7 +1379,7 @@ index c8c54c03..a9213e8f 100644
  		"oauth.signOut": (storage, provider, id, options) => storage.oauth.signOut(provider, id, options),
  
 diff --git a/packages/coding-agent/test/reset-salvage.test.ts b/packages/coding-agent/test/reset-salvage.test.ts
-index a9d3ff02..eb7c5a44 100644
+index a9d3ff028dc6f430a15021c3c49a7494749af1bf..eb7c5a440d11bcaebb0a13dfb75c69d8d6aeabcf 100644
 --- a/packages/coding-agent/test/reset-salvage.test.ts
 +++ b/packages/coding-agent/test/reset-salvage.test.ts
 @@ -198,6 +198,114 @@ describe("reset salvage", () => {

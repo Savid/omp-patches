@@ -8,14 +8,11 @@ on:
     - cron: "17 * * * *"
   push:
     branches: [master]
-    paths: [patches/**, gateway/**, UPSTREAM]
+    paths: [mods/**, hooks/**, patches/**, gateway/**, UPSTREAM]
   workflow_dispatch:
 
 permissions:
-  contents: write
-  packages: write
-  issues: write
-  id-token: write # keyless cosign signing (Sigstore, GitHub OIDC)
+  contents: read
 
 concurrency:
   group: release
@@ -25,17 +22,25 @@ env:
   IMAGE: ghcr.io/savid/omp
 
 jobs:
-  release:
+  plan:
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      bump: ${{ steps.plan.outputs.bump }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      commit: ${{ steps.plan.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: master # a queued run may be older than the last move
           fetch-depth: 0
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.5.0
-
+          persist-credentials: false
       - name: Plan
         id: plan
         env:
@@ -52,7 +57,7 @@ jobs:
           else
             version=$current bump=false
             last=$(git tag -l "v$version-r*" --sort=-v:refname | head -1)
-            if [ -n "$last" ] && git diff --quiet "$last" HEAD -- patches gateway UPSTREAM; then
+            if [ -n "$last" ] && git diff --quiet "$last" HEAD -- mods hooks patches gateway UPSTREAM; then
               echo "omp $version with this series is already released as $last"; exit 0
             fi
           fi
@@ -62,51 +67,97 @@ jobs:
             echo "bump=$bump"
             echo "version=$version"
             echo "tag=v$version-r$revision"
+            echo "commit=$(git rev-parse HEAD)"
           } >>"$GITHUB_OUTPUT"
           echo "releasing omp $version as v$version-r$revision (moved: $bump)"
 
-      - name: Move to the new omp
-        if: steps.plan.outputs.bump == 'true'
-        env:
-          VERSION: ${{ steps.plan.outputs.version }}
-        run: |
-          echo "$VERSION" >UPSTREAM
-          (cd gateway && bun add --exact "@oh-my-pi/pi-coding-agent@$VERSION")
-      - name: Apply
-        if: steps.plan.outputs.release == 'true'
-        run: scripts/apply.sh
+  # Runs omp's own scripts and tests, so it can write nowhere and sign nothing.
+  test:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      tree: ${{ steps.series.outputs.tree }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+          no-cache: true
+      - uses: ./.github/actions/series
+        id: series
+        with:
+          bump: ${{ needs.plan.outputs.bump == 'true' && needs.plan.outputs.version || '' }}
       - name: Test
-        if: steps.plan.outputs.release == 'true'
         run: scripts/test.sh
+      - name: Build
+        run: scripts/build.sh
+      - name: Start the image
+        run: scripts/smoke.sh
+
+  # Makes the same series again and publishes it, running none of omp's code
+  # outside the image build. No caches in either: omp's code could write to them.
+  publish:
+    needs: [plan, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+      issues: write
+      id-token: write # keyless cosign signing (Sigstore, GitHub OIDC)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+          no-cache: true
+      - uses: ./.github/actions/series
+        id: series
+        with:
+          bump: ${{ needs.plan.outputs.bump == 'true' && needs.plan.outputs.version || '' }}
+      - name: Same as tested
+        env:
+          TESTED: ${{ needs.test.outputs.tree }}
+          HERE: ${{ steps.series.outputs.tree }}
+        run: |
+          if [ -z "$TESTED" ] || [ "$TESTED" != "$HERE" ]; then
+            echo "tested ${TESTED:-nothing}, but this is $HERE" >&2; exit 1
+          fi
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: steps.plan.outputs.release == 'true'
+        with:
+          cache-binary: false
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        if: steps.plan.outputs.release == 'true'
         with:
           cosign-release: v3.1.6
-      - name: Build
-        if: steps.plan.outputs.release == 'true'
-        run: scripts/build.sh "$IMAGE:${{ steps.plan.outputs.tag }}"
 
       - name: Commit the move
-        if: steps.plan.outputs.bump == 'true'
+        if: needs.plan.outputs.bump == 'true'
         env:
-          VERSION: ${{ steps.plan.outputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add UPSTREAM gateway/package.json gateway/bun.lock
+          # Saved against the new omp, so the next move only merges what changed since.
+          scripts/save.sh
+          git add UPSTREAM gateway/package.json gateway/bun.lock patches README.md docs
           git commit -m "omp $VERSION"
           git push origin HEAD:master
 
       - name: Publish
-        if: steps.plan.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.plan.outputs.tag }}
-          VERSION: ${{ steps.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          git tag "$TAG" && git push origin "$TAG"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           # amd64 and arm64 in one image; the arm64 half is built without emulation
           # (see gateway/Dockerfile).
@@ -124,29 +175,48 @@ jobs:
             echo
             echo "Image: \`$IMAGE:${TAG#v}\` (\`$digest\`, signed with cosign)"
           } >notes.md
+          # Last: the tag is what says this series is released, so a run that fails before is made again.
+          git tag "$TAG" && git push origin "$TAG"
           gh release create "$TAG" --title "$TAG" --notes-file notes.md
-          for issue in $(gh issue list --state open --search "\"Patches fail on omp\" in:title" --json number,title \
-            -q ".[] | select(.title == \"Patches fail on omp $VERSION\") | .number"); do
+          for issue in $(gh issue list --state open --search "\"on omp $VERSION\" in:title" --json number,title \
+            -q ".[] | select(.title == \"Patches fail on omp $VERSION\" or .title == \"Publishing fails on omp $VERSION\") | .number"); do
             gh issue close "$issue" --comment "Released as $TAG."
           done
 
+  report:
+    needs: [plan, test, publish]
+    if: >-
+      always() && needs.plan.outputs.release == 'true' &&
+      (needs.test.result != 'success' || needs.publish.result != 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
       - name: Report
-        if: failure() && steps.plan.outputs.bump == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.plan.outputs.version }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.plan.outputs.version }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TESTED: ${{ needs.test.result }}
         run: |
+          # Plan stops trying a new omp only on the first of these titles.
           title="Patches fail on omp $VERSION"
+          if [ "$TESTED" = success ]; then title="Publishing fails on omp $VERSION"; fi
           if gh issue list --state open --search "\"$title\" in:title" --json number -q '.[].number' | grep -q .; then
             exit 0
           fi
+          if [ "$TESTED" = success ]; then
+            gh issue create --title "$title" --body "The tests pass, but publishing failed: $RUN. It is tried again every hour, and this issue closes once it works."
+            exit 0
+          fi
           gh issue create --title "$title" --body "$(cat <<EOF
-          The series no longer applies to, or passes on, omp $VERSION: $RUN
+          Our changes no longer apply to, or pass on, omp $VERSION: $RUN
 
           \`\`\`sh
-          scripts/apply.sh $VERSION     # stops at the patch that no longer applies
-          git -C upstream am --continue # once resolved; repeat for each
+          scripts/apply.sh $VERSION     # names a hook to fix in hooks/, or stops at a patch
+          git -C upstream cherry-pick --continue # once a patch is resolved; repeat for each
           echo $VERSION > UPSTREAM
           (cd gateway && bun add --exact @oh-my-pi/pi-coding-agent@$VERSION)
           scripts/test.sh && scripts/save.sh

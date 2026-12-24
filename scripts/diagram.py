@@ -104,7 +104,7 @@ def render(items: list) -> str:
     ]
 
     # The series, last patch on top, on the release.
-    out.append(label(STACK_X, TOP - 22, "PATCH SERIES  ·  GIT AM"))
+    out.append(label(STACK_X, TOP - 22, "MODS, THEN PATCHES"))
     slab_w = STACK_W - DEPTH
     for index, patch in enumerate(reversed(items)):
         y = TOP + index * (SLAB_H + SLAB_GAP)
