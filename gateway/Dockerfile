@@ -5,7 +5,7 @@
 # Multi-arch without emulation: everything that runs (install, checks) runs on
 # the build host's CPU, installing the target's native package
 # (@oh-my-pi/pi-natives-linux-<cpu>); the target stage only copies files.
-FROM --platform=$BUILDPLATFORM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS gateway
+FROM --platform=$BUILDPLATFORM oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8 AS gateway
 ARG TARGETARCH
 WORKDIR /opt/gateway
 COPY gateway/package.json gateway/bun.lock ./
@@ -28,7 +28,7 @@ RUN --mount=type=bind,source=build/removed.txt,target=/tmp/removed.txt \
     while read -r file; do rm -f "node_modules/$file"; done < /tmp/removed.txt
 COPY gateway/start.ts ./start.ts
 
-FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d
+FROM oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8
 LABEL org.opencontainers.image.source="https://github.com/savid/omp-patches" \
       org.opencontainers.image.description="omp auth broker and gateway with the omp-patches series" \
       org.opencontainers.image.licenses="MIT"

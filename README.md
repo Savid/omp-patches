@@ -4,9 +4,10 @@
 
 ![A new omp release, with the patch series applied in order, checked and tested, becomes the ghcr.io/savid/omp image](docs/series.svg)
 
-Every hour CI looks for a new omp release, applies the series to its tag, checks and tests every package it
-touches, and publishes `ghcr.io/savid/omp:<omp version>-r<n>` (also `:<omp version>` and `:latest`) for linux/amd64 and linux/arm64. The image is
-the release as published, with only the patched files swapped in.
+Every hour CI looks for a new omp release and applies the series to its tag. It checks every package the series touches,
+runs the tests around what it changes, and starts the built image. Then it publishes
+`ghcr.io/savid/omp:<omp version>-r<n>` (also `:<omp version>` and `:latest`) for linux/amd64 and linux/arm64. The image
+is the release as published, with only the patched files swapped in.
 
 Every image is signed keylessly with cosign by the release workflow. Verify before running one:
 
