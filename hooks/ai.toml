@@ -1,7 +1,8 @@
 # Where omp calls into our mods (mods/packages/ai/src/mods). Each hook names one
 # line of omp's code and what to put `after`, `before` or in place of it
-# (`replace`). `in` narrows the search to what follows that text. A hook whose
-# line is missing stops the build. See scripts/hooks.py.
+# (`replace`). `in` names the function, `case` or type the line must be in. A
+# hook whose line is missing, or there twice, stops the build. See
+# scripts/hooks.py.
 
 # --- usage and cost: mods/usage.ts ---
 
@@ -168,7 +169,7 @@ times = 2
 [[hook]]
 file = "packages/ai/src/providers/openai-codex-responses.ts"
 in = "async #recoverStreamError("
-before = "if (await this.#try"
+before = "if (await this.#tryRecoverDegenerateToolCall(error)) {"
 add = """
 if (
 	!hasVisibleAssistantContent(this.output) &&

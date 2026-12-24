@@ -28,11 +28,22 @@ fi
 shopt -s nullglob
 patches=("$root"/patches/*.patch)
 
-# Branch $1 at release commit $2, with the mods and hooks as its first commit.
+# Our mods go in as new files, so a stray one would become part of them unseen.
+stray=$(git -C "$dir" ls-files --others --exclude-standard -- packages)
+if [ -n "$stray" ]; then
+	printf 'upstream has files that no commit holds; commit or remove them first:\n%s\n' "$stray" >&2
+	exit 1
+fi
+
+# Branch $1 at release commit $2, with the mods and hooks of $3 as its first commit.
 start() {
 	git -C "$dir" checkout --quiet --force -B "$1" "$2"
-	cp -r "$root/mods/packages" "$dir/"
-	python3 "$root/scripts/hooks.py" "$dir"
+	cp -r "$3/mods/packages" "$dir/"
+	if ! python3 "$3/scripts/hooks.py" "$dir"; then
+		echo "while adding the hooks to omp at $2" >&2
+		git -C "$dir" add packages && git -C "$dir" reset --quiet --hard
+		exit 1
+	fi
 	git -C "$dir" add packages
 	omp commit --quiet --no-verify -m "mods and hooks"
 }
@@ -42,7 +53,7 @@ target=$(git -C "$dir" rev-parse "v$version^{commit}")
 base=$(grep -h '^base-commit: ' "${patches[@]}" /dev/null | head -1 | cut -d' ' -f2 || true)
 
 if [ -z "$base" ] || [ "$base" = "$target" ]; then
-	start patched "$target"
+	start patched "$target" "$root"
 	git -C "$dir" tag --force hooked >/dev/null
 	[ ${#patches[@]} -eq 0 ] || omp am --quiet --3way --keep-cr "${patches[@]}"
 else
@@ -50,7 +61,13 @@ else
 	# carry it over commit by commit: a patch's own context is not enough to
 	# merge from, since a later patch builds on files earlier ones changed.
 	git -C "$dir" cat-file -e "$base^{commit}" 2>/dev/null || git -C "$dir" fetch --quiet --depth 1 "$repo" "$base"
-	start series "$base"
+	# With the mods and hooks it was saved with: those here may be fixed for the new omp.
+	was=$root
+	if git -C "$root" diff --quiet HEAD -- patches; then
+		was=$(mktemp -d)
+		git -C "$root" archive "$(git -C "$root" log -1 --format=%H -- patches)" mods hooks scripts | tar -x -C "$was"
+	fi
+	start series "$base" "$was"
 	from=$(git -C "$dir" rev-parse HEAD)
 	omp am --quiet --3way --keep-cr "${patches[@]}"
 	# Mergiraf, when installed, merges by syntax: two lines added in one place do not conflict.
@@ -58,7 +75,7 @@ else
 		printf '*.ts merge=mergiraf\n*.tsx merge=mergiraf\n' >"$dir/.git/info/attributes"
 		git -C "$dir" config merge.mergiraf.driver 'mergiraf merge --git %O %A %B -s %S -x %X -y %Y -p %P -l %L'
 	fi
-	start patched "$target"
+	start patched "$target" "$root"
 	git -C "$dir" tag --force hooked >/dev/null
 	omp cherry-pick "$from..series" >/dev/null
 fi

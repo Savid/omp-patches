@@ -75,7 +75,11 @@ scripts/test.sh     # check and test what we change
 scripts/save.sh     # write mods/, patches/, this README and the diagram back from the commits
 ```
 
-To change a hook, edit `hooks/*.toml` and apply again. Prefer a mod with a hook over a patch.
+Apply starts over from omp's release, so save first: commits in `upstream/` that are not saved are lost.
+
+Prefer a mod with a hook over a patch. To add one: write `packages/<package>/src/mods/<name>.ts` in `upstream/`, with a
+header comment whose first sentence says what it does, export it from `index.ts` beside it, commit and save. Then
+call it as `mods.<function>(…)` from a hook in `hooks/*.toml` (`scripts/hooks.py` adds the import) and apply again.
 
 When a new omp breaks something, `scripts/apply.sh <version>` says what: a hook to point at new code, or a patch to
 resolve and `git -C upstream cherry-pick --continue`. Then set `UPSTREAM` and the pin in `gateway/package.json`, test

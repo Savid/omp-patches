@@ -10,8 +10,12 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 version=$(cat "$root/UPSTREAM")
 dir=$root/upstream
 
-if [ -d "$dir/.git/rebase-apply" ] || [ -f "$dir/.git/CHERRY_PICK_HEAD" ]; then
-	echo "upstream has a patch in progress: finish it there first" >&2
+if [ -d "$dir/.git/rebase-apply" ] || [ -d "$dir/.git/sequencer" ] || [ -f "$dir/.git/CHERRY_PICK_HEAD" ]; then
+	echo "upstream has patches still to apply: finish with \`git -C upstream cherry-pick --continue\` first" >&2
+	exit 1
+fi
+if ! git -C "$dir" merge-base --is-ancestor hooked HEAD; then
+	echo "upstream's \"mods and hooks\" commit was changed: edit hooks/*.toml, or make it a commit of its own" >&2
 	exit 1
 fi
 if [ -n "$(git -C "$dir" status --porcelain -- packages)" ]; then
