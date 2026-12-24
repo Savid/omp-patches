@@ -15,27 +15,39 @@ cosign verify ghcr.io/savid/omp:<tag> --certificate-oidc-issuer https://token.ac
   --certificate-identity-regexp '^https://github\.com/Savid/omp-patches/\.github/workflows/(release|sign)\.yml@refs/heads/master$'
 ```
 
+## Mods
+
+Our own code, in files omp does not have: `mods/packages/` mirrors omp's `packages/`. omp calls into it through the
+hooks in `hooks/*.toml`, each one or a few lines placed next to a line of omp's code that it names. omp can change
+anything around that line without a conflict; when the line itself goes, the build stops and names the hook.
+
+<!-- mods:start -->
+
+| Mod | Package | What it does |
+|---|---|---|
+| [anthropic-reasoning](mods/packages/ai/src/mods/anthropic-reasoning.ts) | ai | Signed Anthropic thinking over Chat Completions, which has no native slot for a thinking signature |
+| [codex-reasoning](mods/packages/ai/src/mods/codex-reasoning.ts) | ai | Codex reasoning through the gateway |
+| [left-out-thinking](mods/packages/ai/src/mods/left-out-thinking.ts) | ai | Prompt caching keeps working when a client leaves out older thinking |
+| [usage](mods/packages/ai/src/mods/usage.ts) | ai | The gateway reports upstream usage and cost |
+
+<!-- mods:end -->
+
 ## Patches
 
-Each patch's header says what it changes and why. Upstream status is `Pending` (not sent), `Submitted [where]`,
+Changes that rework omp's own code, applied on top with git. Each patch's header says what it changes and why. Upstream status is `Pending` (not sent), `Submitted [where]`,
 `Backport [version]`, `Inappropriate [why]` or `Denied [why]`.
 
 <!-- patches:start -->
 
 | # | Package | Change | Upstream |
 |---|---|---|---|
-| 0001 | ai | [auth gateway reports upstream usage and cost](patches/0001-feat-ai-auth-gateway-reports-upstream-usage-and-cost.patch) | Pending |
-| 0002 | ai | [drop replayed foreign reasoning for Codex targets](patches/0002-fix-ai-drop-replayed-foreign-reasoning-for-Codex-tar.patch) | Pending |
-| 0003 | ai | [replay Codex's own encrypted reasoning through the gateway](patches/0003-fix-ai-replay-Codex-s-own-encrypted-reasoning-throug.patch) | Pending |
-| 0004 | ai | [send Codex reasoning only with its following item; retry refused reasoning](patches/0004-fix-ai-send-Codex-reasoning-only-with-its-following-.patch) | Pending |
-| 0005 | ai | [keep message digests, not messages, in anthropic thread anchors](patches/0005-fix-ai-keep-message-digests-not-messages-in-anthropi.patch) | Pending |
-| 0006 | ai | [drain accounts whose saved reset is about to lapse](patches/0006-feat-ai-drain-accounts-whose-saved-reset-is-about-to.patch) | Pending |
-| 0007 | coding-agent | [auth gateway spends saved resets before they expire](patches/0007-feat-coding-agent-auth-gateway-spends-saved-resets-b.patch) | Pending |
-| 0008 | ai | [keep caching when a client leaves out older thinking](patches/0008-fix-ai-keep-caching-when-a-client-leaves-out-older-t.patch) | Pending |
-| 0009 | ai | [auth gateway serves each chat request's usage by conversation](patches/0009-feat-ai-auth-gateway-serves-each-chat-request-s-usag.patch) | Pending |
-| 0010 | ai | [poll account usage gently](patches/0010-fix-ai-poll-account-usage-gently.patch) | Pending |
-| 0011 | ai | [auth gateway serves its account ranking and saved-reset plan](patches/0011-feat-ai-auth-gateway-serves-its-account-ranking-and-.patch) | Pending |
-| 0012 | ai | [auth gateway finishes its answers before it stops](patches/0012-feat-ai-auth-gateway-finishes-its-answers-before-it-.patch) | Pending |
+| 0001 | ai | [keep message digests, not messages, in anthropic thread anchors](patches/0001-fix-ai-keep-message-digests-not-messages-in-anthropi.patch) | Pending |
+| 0002 | ai | [drain accounts whose saved reset is about to lapse](patches/0002-feat-ai-drain-accounts-whose-saved-reset-is-about-to.patch) | Pending |
+| 0003 | coding-agent | [auth gateway spends saved resets before they expire](patches/0003-feat-coding-agent-auth-gateway-spends-saved-resets-b.patch) | Pending |
+| 0004 | ai | [auth gateway serves each chat request's usage by conversation](patches/0004-feat-ai-auth-gateway-serves-each-chat-request-s-usag.patch) | Pending |
+| 0005 | ai | [poll account usage gently](patches/0005-fix-ai-poll-account-usage-gently.patch) | Pending |
+| 0006 | ai | [auth gateway serves its account ranking and saved-reset plan](patches/0006-feat-ai-auth-gateway-serves-its-account-ranking-and-.patch) | Pending |
+| 0007 | ai | [auth gateway finishes its answers before it stops](patches/0007-feat-ai-auth-gateway-finishes-its-answers-before-it-.patch) | Pending |
 
 <!-- patches:end -->
 
@@ -46,7 +58,7 @@ docker run … ghcr.io/savid/omp:latest broker    # credential vault on :8765; n
 docker run … ghcr.io/savid/omp:latest gateway   # auth gateway on :4000; needs OMP_AUTH_BROKER_URL, /state/broker-token
 ```
 
-State lives in `/state`. Patches 0006 and 0007 spend saved Claude and Codex resets before they expire, only with
+State lives in `/state`. The two saved-reset patches spend saved Claude and Codex resets before they expire, only with
 consent in the gateway's `/state/.omp/agent/config.yml`:
 
 ```yaml
@@ -54,14 +66,17 @@ claudeResets: { autoRedeem5h: "yes", autoRedeemWeekly: "yes", autoRedeemFable: "
 codexResets: { autoRedeem5h: "yes", autoRedeemWeekly: "yes" }
 ```
 
-## Change a patch
+## Change something
 
 ```sh
-scripts/apply.sh    # omp at UPSTREAM in ./upstream, one commit per patch
+scripts/apply.sh    # omp at UPSTREAM in ./upstream: mods and hooks, then one commit per patch
                     # edit and commit there: the commit message is the patch header
-scripts/test.sh     # check and test what the series touches
-scripts/save.sh     # write the commits back to patches/, this README and the diagram
+scripts/test.sh     # check and test what we change
+scripts/save.sh     # write mods/, patches/, this README and the diagram back from the commits
 ```
 
-When a new omp breaks a patch, `scripts/apply.sh <version>` stops on it: resolve, `git -C upstream am --continue`,
-set `UPSTREAM` and the pin in `gateway/package.json`, then test and save.
+To change a hook, edit `hooks/*.toml` and apply again. Prefer a mod with a hook over a patch.
+
+When a new omp breaks something, `scripts/apply.sh <version>` says what: a hook to point at new code, or a patch to
+resolve and `git -C upstream cherry-pick --continue`. Then set `UPSTREAM` and the pin in `gateway/package.json`, test
+and save. With [Mergiraf](https://mergiraf.org) on the `PATH`, as in CI, more patches merge by themselves.

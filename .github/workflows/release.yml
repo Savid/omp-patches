@@ -8,7 +8,7 @@ on:
     - cron: "17 * * * *"
   push:
     branches: [master]
-    paths: [patches/**, gateway/**, UPSTREAM]
+    paths: [mods/**, hooks/**, patches/**, gateway/**, UPSTREAM]
   workflow_dispatch:
 
 permissions:
@@ -52,7 +52,7 @@ jobs:
           else
             version=$current bump=false
             last=$(git tag -l "v$version-r*" --sort=-v:refname | head -1)
-            if [ -n "$last" ] && git diff --quiet "$last" HEAD -- patches gateway UPSTREAM; then
+            if [ -n "$last" ] && git diff --quiet "$last" HEAD -- mods hooks patches gateway UPSTREAM; then
               echo "omp $version with this series is already released as $last"; exit 0
             fi
           fi
@@ -72,6 +72,13 @@ jobs:
         run: |
           echo "$VERSION" >UPSTREAM
           (cd gateway && bun add --exact "@oh-my-pi/pi-coding-agent@$VERSION")
+      - name: Mergiraf
+        if: steps.plan.outputs.bump == 'true'
+        run: |
+          curl -fsSL --retry 3 -o mergiraf.tgz \
+            https://codeberg.org/mergiraf/mergiraf/releases/download/v0.20.0/mergiraf_x86_64-unknown-linux-gnu.tar.gz
+          echo "4341127da8d1da29eced669fbacc1e5d6e530115098de0b82cc9dc551a1acf37  mergiraf.tgz" | sha256sum --check --quiet
+          tar -xzf mergiraf.tgz -C /usr/local/bin mergiraf && rm mergiraf.tgz
       - name: Apply
         if: steps.plan.outputs.release == 'true'
         run: scripts/apply.sh
@@ -95,7 +102,9 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add UPSTREAM gateway/package.json gateway/bun.lock
+          # Saved against the new omp, so the next move only merges what changed since.
+          scripts/save.sh
+          git add UPSTREAM gateway/package.json gateway/bun.lock patches README.md docs
           git commit -m "omp $VERSION"
           git push origin HEAD:master
 
@@ -142,11 +151,11 @@ jobs:
             exit 0
           fi
           gh issue create --title "$title" --body "$(cat <<EOF
-          The series no longer applies to, or passes on, omp $VERSION: $RUN
+          Our changes no longer apply to, or pass on, omp $VERSION: $RUN
 
           \`\`\`sh
-          scripts/apply.sh $VERSION     # stops at the patch that no longer applies
-          git -C upstream am --continue # once resolved; repeat for each
+          scripts/apply.sh $VERSION     # names a hook to fix in hooks/, or stops at a patch
+          git -C upstream cherry-pick --continue # once a patch is resolved; repeat for each
           echo $VERSION > UPSTREAM
           (cd gateway && bun add --exact @oh-my-pi/pi-coding-agent@$VERSION)
           scripts/test.sh && scripts/save.sh

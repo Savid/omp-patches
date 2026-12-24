@@ -1,0 +1,16 @@
+# omp's own tests, where our mods change what they expect.
+
+[[hook]]
+file = "packages/ai/test/auth-gateway-anthropic-messages.test.ts"
+replace = 'expect(parsed.context.systemPrompt).toEqual(["You are X\n\nBe brief."]);'
+add = 'expect(parsed.context.systemPrompt).toEqual(["You are X", "Be brief."]);'
+
+[[hook]]
+file = "packages/ai/test/auth-gateway-openai-chat.test.ts"
+replace = "prompt_tokens_details: { cached_tokens: 4 },"
+add = "prompt_tokens_details: { cached_tokens: 4, cache_write_tokens: 6 },"
+
+[[hook]]
+file = "packages/ai/test/auth-gateway-openai-responses.test.ts"
+replace = "input_tokens_details: { cached_tokens: 4 },"
+add = "input_tokens_details: { cached_tokens: 4, cache_write_tokens: 6 },"

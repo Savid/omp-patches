@@ -29,7 +29,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 packages/ai/test/anthropic-message-thread-anchors.test.ts
 
 diff --git a/packages/ai/src/providers/anthropic-threads.ts b/packages/ai/src/providers/anthropic-threads.ts
-index d9ea579c..a2b82e73 100644
+index d9ea579ca17a71595f3fc5e10cca7b36c30472d4..a2b82e73a51a07d3f0d158d34a66f26f264d0c01 100644
 --- a/packages/ai/src/providers/anthropic-threads.ts
 +++ b/packages/ai/src/providers/anthropic-threads.ts
 @@ -92,8 +92,14 @@ export interface AnthropicThreadChain {
@@ -173,7 +173,7 @@ index d9ea579c..a2b82e73 100644
  /**
 diff --git a/packages/ai/test/anthropic-message-thread-anchors.test.ts b/packages/ai/test/anthropic-message-thread-anchors.test.ts
 new file mode 100644
-index 00000000..6b2f1ab7
+index 0000000000000000000000000000000000000000..6b2f1ab76eef52b89f2147ed27b15683919feefb
 --- /dev/null
 +++ b/packages/ai/test/anthropic-message-thread-anchors.test.ts
 @@ -0,0 +1,118 @@
@@ -295,3 +295,6 @@ index 00000000..6b2f1ab7
 +		expect(edited?.kind).toBe("create");
 +	});
 +});
+
+base-commit: a3ee8733b028615be70b7cad9983c6acb47d6570
+prerequisite-patch-id: 50feafa0eb3e1d41aaf88dec0af4e413903dae5f

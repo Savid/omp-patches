@@ -54,7 +54,7 @@ Upstream-Status: Pending
  create mode 100644 packages/ai/test/auth-gateway-session-state-found.test.ts
 
 diff --git a/packages/ai/src/auth-gateway/dispatch.ts b/packages/ai/src/auth-gateway/dispatch.ts
-index 7d50375a..87723dea 100644
+index 7d50375ae1d363676820bf68b0b947a93ec8c438..87723deadaa340be0023efd0d3cc55bcefdfee02 100644
 --- a/packages/ai/src/auth-gateway/dispatch.ts
 +++ b/packages/ai/src/auth-gateway/dispatch.ts
 @@ -72,6 +72,8 @@ export interface AuthGatewayRouteOptions {
@@ -67,7 +67,7 @@ index 7d50375a..87723dea 100644
  
  /** The route options a request's credential lookups read. */
 diff --git a/packages/ai/src/auth-gateway/http.ts b/packages/ai/src/auth-gateway/http.ts
-index 311cd05a..f3ec0446 100644
+index 311cd05a36f3b148fede2d9dc2ad681e80250c51..f3ec044691e133be533e325d987a9ba7f1cefacd 100644
 --- a/packages/ai/src/auth-gateway/http.ts
 +++ b/packages/ai/src/auth-gateway/http.ts
 @@ -307,6 +307,84 @@ export function resolveClientIdentity(headers: Headers): ClientUsageIdentity {
@@ -156,7 +156,7 @@ index 311cd05a..f3ec0446 100644
   * Priority order for resolving a client-supplied prompt-cache identity. The
   * first non-empty value wins. When none are present, the gateway derives a
 diff --git a/packages/ai/src/auth-gateway/index.ts b/packages/ai/src/auth-gateway/index.ts
-index 10beb2c2..8e0da608 100644
+index 10beb2c27c1e3c147489abcd1068b221b21b1dfa..8e0da6082c861b723e5b14510599812540aa3016 100644
 --- a/packages/ai/src/auth-gateway/index.ts
 +++ b/packages/ai/src/auth-gateway/index.ts
 @@ -1,6 +1,7 @@
@@ -169,7 +169,7 @@ index 10beb2c2..8e0da608 100644
  export * from "./tunnel";
 diff --git a/packages/ai/src/auth-gateway/request-log.ts b/packages/ai/src/auth-gateway/request-log.ts
 new file mode 100644
-index 00000000..74a02265
+index 0000000000000000000000000000000000000000..74a0226517fe593f12f9b94bc90e03fafd233cc2
 --- /dev/null
 +++ b/packages/ai/src/auth-gateway/request-log.ts
 @@ -0,0 +1,152 @@
@@ -326,7 +326,7 @@ index 00000000..74a02265
 +	};
 +}
 diff --git a/packages/ai/src/auth-gateway/server.ts b/packages/ai/src/auth-gateway/server.ts
-index 0218872a..7bb34b98 100644
+index 0218872ac1c29b02ed6f5d743ac599d20a322328..7bb34b98c55f09376ffd57e2b38e1a0e2703d2a1 100644
 --- a/packages/ai/src/auth-gateway/server.ts
 +++ b/packages/ai/src/auth-gateway/server.ts
 @@ -11,6 +11,7 @@
@@ -626,7 +626,7 @@ index 0218872a..7bb34b98 100644
  
  			// TypeSafe System One judgments (jev). TypeSafe SDKs and omp's own
 diff --git a/packages/ai/src/auth-gateway/session-state.ts b/packages/ai/src/auth-gateway/session-state.ts
-index e427ae1c..c5bd4ac3 100644
+index e427ae1cad184999de7154a9de81edd277a5b008..c5bd4ac33acedca5496a99d104d788e7d01e6f8d 100644
 --- a/packages/ai/src/auth-gateway/session-state.ts
 +++ b/packages/ai/src/auth-gateway/session-state.ts
 @@ -51,6 +51,18 @@ type SessionDisposeReason = "evict" | "shutdown";
@@ -702,7 +702,7 @@ index e427ae1c..c5bd4ac3 100644
  
  	/**
 diff --git a/packages/ai/src/providers/anthropic-threads.ts b/packages/ai/src/providers/anthropic-threads.ts
-index a2b82e73..243f204a 100644
+index a2b82e73a51a07d3f0d158d34a66f26f264d0c01..243f204a08b66d80efba05dd5f022e8999a79689 100644
 --- a/packages/ai/src/providers/anthropic-threads.ts
 +++ b/packages/ai/src/providers/anthropic-threads.ts
 @@ -123,6 +123,38 @@ export interface AnthropicThreadRequest {
@@ -832,7 +832,7 @@ index a2b82e73..243f204a 100644
  	 * Handle a pre-stream failure of the planned request. Returns how to resend
  	 * it when the server refused it for a thread reason; `undefined` leaves the
 diff --git a/packages/ai/src/providers/anthropic.ts b/packages/ai/src/providers/anthropic.ts
-index c84bdc58..92a6be23 100644
+index cf898805dcb1a92c765c42d6f6ce87835f49dec6..dbb5182ed86a19d1059dcfbd154f3808cf488680 100644
 --- a/packages/ai/src/providers/anthropic.ts
 +++ b/packages/ai/src/providers/anthropic.ts
 @@ -1426,15 +1426,27 @@ function reportedDropKey(params: MessageCreateParamsStreaming, path: string | un
@@ -947,7 +947,7 @@ index c84bdc58..92a6be23 100644
  			output.duration = performance.now() - startTime;
 diff --git a/packages/ai/test/anthropic-message-thread-decisions.test.ts b/packages/ai/test/anthropic-message-thread-decisions.test.ts
 new file mode 100644
-index 00000000..fd4afaf9
+index 0000000000000000000000000000000000000000..fd4afaf93435d5c376a99bc8e3b299ae49ffbd8d
 --- /dev/null
 +++ b/packages/ai/test/anthropic-message-thread-decisions.test.ts
 @@ -0,0 +1,105 @@
@@ -1058,7 +1058,7 @@ index 00000000..fd4afaf9
 +});
 diff --git a/packages/ai/test/auth-gateway-request-log.test.ts b/packages/ai/test/auth-gateway-request-log.test.ts
 new file mode 100644
-index 00000000..bd4140e6
+index 0000000000000000000000000000000000000000..bd4140e66a3c0191f3b50c2431730c6f16caff0f
 --- /dev/null
 +++ b/packages/ai/test/auth-gateway-request-log.test.ts
 @@ -0,0 +1,239 @@
@@ -1303,7 +1303,7 @@ index 00000000..bd4140e6
 +});
 diff --git a/packages/ai/test/auth-gateway-session-state-found.test.ts b/packages/ai/test/auth-gateway-session-state-found.test.ts
 new file mode 100644
-index 00000000..947757c9
+index 0000000000000000000000000000000000000000..947757c9a544f58d108ffe8ae518cf03687c04a0
 --- /dev/null
 +++ b/packages/ai/test/auth-gateway-session-state-found.test.ts
 @@ -0,0 +1,52 @@

@@ -1,0 +1,195 @@
+# Where omp calls into our mods (mods/packages/ai/src/mods). Each hook names one
+# line of omp's code and what to put `after`, `before` or in place of it
+# (`replace`). `in` narrows the search to what follows that text. A hook whose
+# line is missing stops the build. See scripts/hooks.py.
+
+# --- usage and cost: mods/usage.ts ---
+
+[[hook]]
+file = "packages/ai/src/providers/openai-shared.ts"
+in = "export function applyProviderReportedCost("
+after = "applyReportedUsageCost(usage, reportedCost);"
+add = "mods.markByokFee(usage, rawUsage, mode);"
+
+[[hook]]
+file = "packages/ai/src/providers/openai-shared.ts"
+in = "export function applyReportedUsageCost("
+after = "usage.cost.total = reportedCost;"
+add = "mods.report(usage, { charge: reportedCost });"
+
+[[hook]]
+file = "packages/ai/src/providers/openai-shared.ts"
+in = "export function calculateOpenAIUsageAccounting("
+after = "totalTokens: input + accounting.outputTokens"
+add = "...(accounting.cacheWriteOpenRouter !== undefined ? mods.report({}, { cacheWrite: true }) : {}),"
+
+[[hook]]
+file = "packages/ai/src/providers/anthropic.ts"
+after = "usage.cacheWrite = source.cache_creation_input_tokens || 0;"
+add = "if (source.cache_creation_input_tokens != null) mods.report(usage, { cacheWrite: true });"
+
+[[hook]]
+file = "packages/ai/src/providers/anthropic.ts"
+after = "output.usage.cacheWrite = deltaUsage.cache_creation_input_tokens;"
+add = "mods.report(output.usage, { cacheWrite: true });"
+
+[[hook]]
+file = "packages/ai/src/providers/anthropic-messages-server.ts"
+in = "function encodeUsage("
+after = "cache_creation_input_tokens: message.usage.cacheWrite,"
+add = "...mods.chargeFields(message.usage),"
+
+[[hook]]
+file = "packages/ai/src/providers/openai-chat-server.ts"
+in = "function buildUsage("
+before = "return usage;"
+add = "Object.assign(usage, mods.chatUsageFields(message.usage));"
+
+[[hook]]
+file = "packages/ai/src/providers/openai-responses-server.ts"
+in = "function buildUsage("
+after = "total_tokens: inputTokens + u.output,"
+add = "...mods.responsesUsageFields(u),"
+
+# Ask OpenRouter for no response cache: a cached answer reports no usage.
+[[hook]]
+file = "packages/ai/src/utils/openrouter-headers.ts"
+replace = '"X-OpenRouter-Cache": "true",'
+add = ""
+
+[[hook]]
+file = "packages/ai/src/utils/openrouter-headers.ts"
+replace = '"X-OpenRouter-Cache-TTL": "3600",'
+add = ""
+
+# --- signed Anthropic thinking over Chat Completions: mods/anthropic-reasoning.ts ---
+
+# System blocks stay separate: an upstream reads one starting with
+# `x-anthropic-billing-header:` as metadata, so joining it with the prompt that
+# follows would drop the prompt.
+[[hook]]
+file = "packages/ai/src/providers/anthropic-messages-server.ts"
+replace = 'return parts.length > 0 ? [parts.join("\n\n")] : undefined;'
+add = "return parts.length > 0 ? parts : undefined;"
+
+[[hook]]
+file = "packages/ai/src/providers/openai-chat-server-schema.ts"
+in = "export const assistantMessageSchema = type({"
+after = "role: \"'assistant'\""
+add = '"reasoning_details?": "unknown[] | null",'
+
+[[hook]]
+file = "packages/ai/src/providers/openai-chat-server.ts"
+in = 'case "assistant":'
+before = "break;"
+add = "mods.replayAnthropicReasoning(messages, m);"
+
+[[hook]]
+file = "packages/ai/src/providers/openai-chat-server.ts"
+in = "export function encodeResponse("
+before = "if (toolCalls.length > 0) {"
+add = "Object.assign(responseMessage, ...mods.reasoningDetails(message));"
+
+[[hook]]
+file = "packages/ai/src/providers/openai-chat-server.ts"
+in = "export function encodeStream("
+before = "writeSse(controller, baseChunk({}, finishReason"
+add = """
+for (const delta of mods.reasoningDetails(event.message))
+	writeSse(controller, baseChunk(delta, null));
+"""
+
+# --- Codex reasoning: mods/codex-reasoning.ts ---
+
+[[hook]]
+file = "packages/ai/src/providers/transform-messages.ts"
+before = "if (isSameModel && sanitized.thinkingSignature) return sanitized;"
+add = "if (mods.replaysNatively(sanitized, assistantMsg, model)) return sanitized;"
+
+[[hook]]
+file = "packages/ai/src/providers/transform-messages.ts"
+before = "// Other cross-API targets (openai-responses encrypted blobs"
+add = "if (mods.dropsReasoning(sanitized, assistantMsg, model)) return [];"
+
+[[hook]]
+file = "packages/ai/src/providers/openai-responses-server.ts"
+in = 'case "assistant": {'
+before = "break;"
+add = "mods.joinAssistantTurn(messages);"
+
+[[hook]]
+file = "packages/ai/src/providers/openai-responses-server.ts"
+before = "const tools = buildTools(data.tools);"
+add = "mods.markToolTurns(messages);"
+
+# The streamed reasoning item is the one `response.completed` carries,
+# `encrypted_content` included: clients such as Codex keep it and replay it.
+[[hook]]
+file = "packages/ai/src/providers/openai-responses-server.ts"
+in = "interface OpenReasoning {"
+after = "reasoningText: string;"
+add = "signature?: string;"
+
+[[hook]]
+file = "packages/ai/src/providers/openai-responses-server.ts"
+after = "cur.reasoningText = text;"
+add = """
+const part = ev.partial.content[ev.contentIndex];
+if (part?.type === "thinking") cur.signature = part.thinkingSignature;
+"""
+
+[[hook]]
+file = "packages/ai/src/providers/openai-responses-server.ts"
+replace = 'const summary = [{ type: "summary_text" as const, text: target.reasoningText ?? "" }];'
+add = "const { reasoningText: thinking, signature: thinkingSignature, itemId } = target;"
+
+[[hook]]
+file = "packages/ai/src/providers/openai-responses-server.ts"
+replace = 'const item = { type: "reasoning" as const, id: target.itemId, summary };'
+add = 'const item = buildReasoningItem({ type: "thinking", thinking, thinkingSignature, itemId });'
+
+[[hook]]
+file = "packages/ai/src/providers/openai-codex-responses.ts"
+in = "function createCodexRequestContext("
+after = "const providerSessionState = getCodexProviderSessionState("
+add = "mods.dropRefusedReasoning(transformedBody, providerSessionState);"
+
+[[hook]]
+file = "packages/ai/src/providers/openai-codex-responses.ts"
+replace = "= await openInitialCodexEventStream(model, options, requestSetup, requestContext);"
+add = """
+= await mods.sendReasoning(requestContext, context =>
+	openInitialCodexEventStream(model, options, requestSetup, context),
+);
+"""
+times = 2
+
+# A refusal arrives before any output, so sending the request again is safe.
+[[hook]]
+file = "packages/ai/src/providers/openai-codex-responses.ts"
+in = "async #recoverStreamError("
+before = "if (await this.#try"
+add = """
+if (
+	!hasVisibleAssistantContent(this.output) &&
+	!this.options?.signal?.aborted &&
+	mods.stripRefusedReasoning(this.requestContext, error)
+) {
+	await this.#replayRebuiltRequest();
+	return true;
+}
+"""
+
+[[hook]]
+file = "packages/ai/src/providers/openai-codex-responses.ts"
+in = "function convertMessages("
+replace = "return messages;"
+add = "return mods.dropUnfollowedReasoning(messages);"
+
+# --- prompt caching when a client leaves out older thinking: mods/left-out-thinking.ts ---
+
+[[hook]]
+file = "packages/ai/src/providers/anthropic.ts"
+in = "function applyPromptCaching("
+after = "if (trailingCandidates.length > 0) decorate(trailingCandidates[0]);"
+add = "mods.leftOutThinkingAnchor(params.messages, messageEnd, isToolControlMessage).forEach(decorate);"

@@ -52,7 +52,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  10 files changed, 614 insertions(+), 53 deletions(-)
 
 diff --git a/packages/ai/src/auth-broker/remote-store.ts b/packages/ai/src/auth-broker/remote-store.ts
-index f51da474..bb4c1a1f 100644
+index f51da47421885c72c5a2914a54bfd55575f585e7..bb4c1a1f6f5a2b6dbd35fcd126ddf9b116d8670b 100644
 --- a/packages/ai/src/auth-broker/remote-store.ts
 +++ b/packages/ai/src/auth-broker/remote-store.ts
 @@ -122,6 +122,12 @@ function isCredentialInAccountPool(
@@ -170,7 +170,7 @@ index f51da474..bb4c1a1f 100644
  		return merged;
  	}
 diff --git a/packages/ai/src/auth-gateway/server.ts b/packages/ai/src/auth-gateway/server.ts
-index 7bb34b98..0eac302c 100644
+index 7bb34b98c55f09376ffd57e2b38e1a0e2703d2a1..0eac302c596471a2f2f4094d86c8365d829946ea 100644
 --- a/packages/ai/src/auth-gateway/server.ts
 +++ b/packages/ai/src/auth-gateway/server.ts
 @@ -451,6 +451,15 @@ interface GatewayTurn {
@@ -190,7 +190,7 @@ index 7bb34b98..0eac302c 100644
  	logger.info("auth-gateway request", {
  		requestId,
 diff --git a/packages/ai/src/auth/usage-cache.ts b/packages/ai/src/auth/usage-cache.ts
-index 5e4daef3..1962458c 100644
+index 5e4daef39859c29892f009de95ba71357d6cc338..1962458c96247f61254342558246bd7be43045cd 100644
 --- a/packages/ai/src/auth/usage-cache.ts
 +++ b/packages/ai/src/auth/usage-cache.ts
 @@ -88,7 +88,13 @@ function withoutRawPayload(value: unknown): unknown {
@@ -209,7 +209,7 @@ index 5e4daef3..1962458c 100644
  	const { resetCredits: _spent, ...rest } = report;
  	return { ...rest, limits: report.limits.filter(limit => !cleared.includes(limit.id)) };
 diff --git a/packages/ai/src/auth/usage.ts b/packages/ai/src/auth/usage.ts
-index 0029ef45..be523db6 100644
+index 3323faa0dd510e969d02d2076439d3e49608492f..3f0c89b816eccac72ad69569d8cdeeaa723393ea 100644
 --- a/packages/ai/src/auth/usage.ts
 +++ b/packages/ai/src/auth/usage.ts
 @@ -59,6 +59,11 @@ import {
@@ -224,8 +224,8 @@ index 0029ef45..be523db6 100644
  /** Convert an OAuth usage credential into a refreshable stored shape; used by probes and health. */
  export function buildRefreshableOauthCredential(credential: UsageCredential): OAuthCredential | null {
  	if (!credential.accessToken || !credential.refreshToken || credential.expiresAt === undefined) {
-@@ -172,6 +177,11 @@ export class UsageService implements UsageApi {
- 	#rowFailureKeys = new Map<string, string>();
+@@ -174,6 +179,11 @@ export class UsageService implements UsageApi {
+ 	readonly #throwingSupports = new WeakSet<UsageProvider>();
  	/** How long a fetched report stays fresh; `null` turns polling off (see {@link #offProbeDue}). */
  	#refreshIntervalMs: number | null = USAGE_REPORT_TTL_MS;
 +	/** Per provider, on `performance`'s clock. */
@@ -236,7 +236,7 @@ index 0029ef45..be523db6 100644
  	/** Polling off: the cache refresh epoch each report key last probed under. */
  	#offProbedEpochs = new Map<string, number>();
  	readonly fetch: typeof fetch;
-@@ -532,10 +542,18 @@ export class UsageService implements UsageApi {
+@@ -548,10 +558,18 @@ export class UsageService implements UsageApi {
  		return true;
  	}
  
@@ -256,7 +256,7 @@ index 0029ef45..be523db6 100644
  	): Promise<UsageReport | null> {
  		const timeoutMs = options.timeoutMs;
  		const cacheKey = this.#deps.cache.reportKey(request);
-@@ -590,6 +608,13 @@ export class UsageService implements UsageApi {
+@@ -606,6 +624,13 @@ export class UsageService implements UsageApi {
  		const refreshEpoch = this.#deps.cache.refreshEpoch(request.provider);
  		const recoveryEpoch = this.#deps.cache.recoveryEpoch(request.provider);
  		const promise = (async () => {
@@ -270,7 +270,7 @@ index 0029ef45..be523db6 100644
  			const result = await this.#fetchUsageUncached(request, timeoutMs);
  			// Block marks bump the generation too: a report racing a fresh 429 may
  			// predate it, so it answers this probe but is neither cached nor used
-@@ -1144,7 +1169,11 @@ export class UsageService implements UsageApi {
+@@ -1160,7 +1185,11 @@ export class UsageService implements UsageApi {
  	}
  
  	/**
@@ -283,7 +283,7 @@ index 0029ef45..be523db6 100644
  	 * manually invalidated provider probes accounts one at a time.
  	 */
  	#fetchUsageRequests(
-@@ -1152,23 +1181,33 @@ export class UsageService implements UsageApi {
+@@ -1168,23 +1197,33 @@ export class UsageService implements UsageApi {
  		serializedProviders: ReadonlySet<Provider>,
  		background: boolean | undefined,
  	): Promise<Array<UsageReport | null>> {
@@ -335,7 +335,7 @@ index 0029ef45..be523db6 100644
  
  	/**
 diff --git a/packages/ai/src/usage/claude.ts b/packages/ai/src/usage/claude.ts
-index b931d3c4..5fac0c15 100644
+index b931d3c4f9dffe738e85f7b07c0b62310a04a2ec..5fac0c1543722e9eab4f03e6460b9edcd78da6fa 100644
 --- a/packages/ai/src/usage/claude.ts
 +++ b/packages/ai/src/usage/claude.ts
 @@ -47,6 +47,107 @@ const EXTRA_USAGE_LIMIT_ID = "anthropic:extra";
@@ -567,7 +567,7 @@ index b931d3c4..5fac0c15 100644
  }
  
 diff --git a/packages/ai/test/auth-gateway-usage.test.ts b/packages/ai/test/auth-gateway-usage.test.ts
-index 1bfda736..74a2b6ee 100644
+index 1bfda7367e90d9596fd406ff2768e862459395c6..74a2b6ee5fcd05eccd3c09c85ab31d85543e6479 100644
 --- a/packages/ai/test/auth-gateway-usage.test.ts
 +++ b/packages/ai/test/auth-gateway-usage.test.ts
 @@ -2,6 +2,8 @@ import { expect, test, vi } from "bun:test";
@@ -642,7 +642,7 @@ index 1bfda736..74a2b6ee 100644
 +	}
 +});
 diff --git a/packages/ai/test/auth-storage-usage-cache.test.ts b/packages/ai/test/auth-storage-usage-cache.test.ts
-index f1c98969..55f479b4 100644
+index f1c98969449c5e5a9a8209e4aa740710ac7210ce..55f479b48f24f081849cabc32c1a632c1a8c7a88 100644
 --- a/packages/ai/test/auth-storage-usage-cache.test.ts
 +++ b/packages/ai/test/auth-storage-usage-cache.test.ts
 @@ -117,6 +117,7 @@ function apiKeyRow(id: number, provider: string, key: string): StoredAuthCredent
@@ -887,7 +887,7 @@ index f1c98969..55f479b4 100644
  		let now = 1_800_000_000_000;
  		vi.spyOn(Date, "now").mockImplementation(() => now);
 diff --git a/packages/ai/test/remote-auth-store.test.ts b/packages/ai/test/remote-auth-store.test.ts
-index 6165f38f..7b292912 100644
+index 6165f38fa0e5059b6416e52442a75c725fc5cd3c..7b292912b1ce9b58b48a5986a8fd1a60f8fe7f2d 100644
 --- a/packages/ai/test/remote-auth-store.test.ts
 +++ b/packages/ai/test/remote-auth-store.test.ts
 @@ -753,6 +753,41 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
@@ -933,7 +933,7 @@ index 6165f38f..7b292912 100644
  		const { store, fetchUsage } = offlineStore();
  		fetchUsage.mockRejectedValue(new Error("broker offline"));
 diff --git a/packages/coding-agent/src/session/claude-auto-reset.ts b/packages/coding-agent/src/session/claude-auto-reset.ts
-index 06786b70..f2e90db0 100644
+index 06786b70608be1b460a79686cb256604d87e6153..f2e90db02f761d3cd4649b33b6e8f6bc314f3a85 100644
 --- a/packages/coding-agent/src/session/claude-auto-reset.ts
 +++ b/packages/coding-agent/src/session/claude-auto-reset.ts
 @@ -30,6 +30,8 @@ const FIVE_HOUR_LIMIT_ID = "anthropic:5h";
@@ -959,7 +959,7 @@ index 06786b70..f2e90db0 100644
  			continue;
  		}
 diff --git a/packages/coding-agent/test/claude-auto-reset.test.ts b/packages/coding-agent/test/claude-auto-reset.test.ts
-index 2232d433..5698266c 100644
+index 2232d433550ebb0673b3eec2a58409ed083f709c..5698266c8e39468e8aff84168f224f6986d7cd93 100644
 --- a/packages/coding-agent/test/claude-auto-reset.test.ts
 +++ b/packages/coding-agent/test/claude-auto-reset.test.ts
 @@ -711,6 +711,15 @@ describe("planClaudeResetRedemptions: fill-first salvage", () => {
