@@ -1,6 +1,7 @@
 /**
  * `omp auth-gateway serve` as the image runs it: that the command itself starts
- * the saved-reset salvage, serves its plan, and finishes answers when stopped.
+ * the saved-reset salvage, serves its plan, keeps `openai/*` to Codex, and
+ * finishes answers when stopped.
  */
 import { expect, test } from "bun:test";
 import * as fs from "node:fs";
@@ -12,7 +13,7 @@ import { isolatedCliEnv } from "../helpers/Ucodingagen29";
 
 const BEARER = "gateway-wiring-token";
 
-test("auth-gateway serve spends saved resets under consent, and finishes an answer after SIGTERM", async () => {
+test("auth-gateway serve spends saved resets under consent, keeps openai/* to Codex, and finishes an answer after SIGTERM", async () => {
 	using dir = TempDir.createSync("omp-gateway-wiring-");
 	const home = dir.join("home");
 	fs.mkdirSync(path.join(home, ".omp/agent"), { recursive: true });
@@ -41,7 +42,7 @@ test("auth-gateway serve spends saved resets under consent, and finishes an answ
 	const extension = dir.join("acme.ts");
 	await Bun.write(
 		extension,
-		`export default pi => pi.registerProvider("acme", { baseUrl: "http://127.0.0.1:${upstream.port}/v1", api: "openai-completions", models: [{ id: "chat" }], oauth: { name: "Acme", login: async () => { throw new Error("no"); } } });\n`,
+		`export default pi => pi.registerProvider("acme", { baseUrl: "http://127.0.0.1:${upstream.port}/v1", api: "openai-completions", models: [{ id: "chat" }, { id: "openai/chat" }], oauth: { name: "Acme", login: async () => { throw new Error("no"); } } });\n`,
 	);
 	const store = await SqliteAuthCredentialStore.open(dir.join("broker.db"));
 	const storage = new AuthStorage(store);
@@ -89,11 +90,15 @@ test("auth-gateway serve spends saved resets under consent, and finishes an answ
 		expect(plan.status).toBe(200);
 		expect(await plan.json()).toMatchObject({ providers: ["anthropic"], plans: [], spends: [] });
 
-		const answer = await fetch(new URL("/v1/chat/completions", url), {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ model: "acme/chat", stream: true, messages: [{ role: "user", content: "hi" }] }),
-		});
+		const ask = (model: string) =>
+			fetch(new URL("/v1/chat/completions", url), {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ model, stream: true, messages: [{ role: "user", content: "hi" }] }),
+			});
+		// Codex is not logged in here, and no other provider's `openai/chat` may answer for it.
+		expect((await ask("openai/chat")).status).toBe(404);
+		const answer = await ask("acme/chat");
 		expect(answer.status).toBe(200);
 		await asked.promise;
 		proc.kill("SIGTERM");

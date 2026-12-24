@@ -186,7 +186,7 @@ index 0000000000000000000000000000000000000000..a480c53fd588b1952fa0eac6b6f381b0
 +	gateway.storage.close();
 +});
 diff --git a/packages/coding-agent/src/cli/auth-gateway-cli.ts b/packages/coding-agent/src/cli/auth-gateway-cli.ts
-index ab0d9adbca88929ec7ff3e9859814a1f08567c26..9bd97bc43002a8ac47f4bf41bac8681e3b0ecbee 100644
+index 72355e64705f9f7b55a10793d82b52eda01e5e48..6f41d0b9ed90755e4b897e08d81d6f47c75d949f 100644
 --- a/packages/coding-agent/src/cli/auth-gateway-cli.ts
 +++ b/packages/coding-agent/src/cli/auth-gateway-cli.ts
 @@ -41,7 +41,7 @@ import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";

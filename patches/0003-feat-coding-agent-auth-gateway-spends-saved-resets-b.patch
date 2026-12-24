@@ -151,7 +151,7 @@ index b5e5246ba210cf8bebb0670179f8d9264dd6b5f6..27edf7209c28560ee1b5550ef1a7c99b
  		const f = await fixture();
  		f.state.nextGrant = "new-offer";
 diff --git a/packages/coding-agent/src/cli/auth-gateway-cli.ts b/packages/coding-agent/src/cli/auth-gateway-cli.ts
-index 1e70b998a36ba6c11dde7398f4a3d9163d723d78..a1c00477eff62798eb848077c8aeab4d2d42cddd 100644
+index 2adef5825665de290399ba4c165096696d73ea51..524f2df805c04ea4de50605d4dbe7f9bb12c4ace 100644
 --- a/packages/coding-agent/src/cli/auth-gateway-cli.ts
 +++ b/packages/coding-agent/src/cli/auth-gateway-cli.ts
 @@ -57,6 +57,7 @@ import {

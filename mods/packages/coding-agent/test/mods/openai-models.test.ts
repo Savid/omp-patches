@@ -3,6 +3,7 @@ import { describe, expect, it } from "bun:test";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { indexModelsByRequestId, resolveGatewayModel } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-cli";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 
 function model(api: Api, provider: string, id: string): Model<Api> {
 	return buildModel({
@@ -50,6 +51,19 @@ describe("openai/<id> through the gateway", () => {
 	it("is Codex's even with an OpenAI API key", () => {
 		expect(served("openai/gpt-6-luna", ["openai", "openai-codex"])).toBe("openai-codex gpt-6-luna");
 		expect(served("openai/gpt-4o", ["openai", "openai-codex"])).toBeUndefined();
+	});
+
+	it("does not fall back to a role named after it", () => {
+		const settings = Settings.isolated({ modelRoles: { smol: "openrouter/openai/gpt-4o" } });
+		const index = indexModelsByRequestId(MODELS, new Set(["openrouter", "openai-codex"]));
+		expect(resolveGatewayModel("@smol", index, undefined, settings)?.provider).toBe("openrouter");
+		expect(resolveGatewayModel("openai/gpt-6-luna,@smol", index, undefined, settings)).toBeUndefined();
+	});
+
+	it("is refused to a client that may not use Codex", () => {
+		const index = indexModelsByRequestId(MODELS, new Set(["openrouter", "openai-codex"]));
+		const accepts = (candidate: Model<Api>) => candidate.provider === "openrouter";
+		expect(resolveGatewayModel("openai/gpt-6-luna", index, { accepts })).toBeUndefined();
 	});
 
 	it("leaves every other name alone", () => {

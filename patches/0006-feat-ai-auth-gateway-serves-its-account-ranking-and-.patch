@@ -1045,7 +1045,7 @@ index 0000000000000000000000000000000000000000..8203eb682b34246a51f1a471d6d8bc8e
 +	});
 +});
 diff --git a/packages/coding-agent/src/cli/auth-gateway-cli.ts b/packages/coding-agent/src/cli/auth-gateway-cli.ts
-index a1c00477eff62798eb848077c8aeab4d2d42cddd..ab0d9adbca88929ec7ff3e9859814a1f08567c26 100644
+index 524f2df805c04ea4de50605d4dbe7f9bb12c4ace..72355e64705f9f7b55a10793d82b52eda01e5e48 100644
 --- a/packages/coding-agent/src/cli/auth-gateway-cli.ts
 +++ b/packages/coding-agent/src/cli/auth-gateway-cli.ts
 @@ -470,6 +470,10 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {

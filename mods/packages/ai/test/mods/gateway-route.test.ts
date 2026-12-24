@@ -200,4 +200,26 @@ describe("auth-gateway answers, through its router", () => {
 			expect(sent.flatMap(item => item.encrypted_content ?? [])).toEqual(["opaque"]);
 		});
 	}
+
+	for (const requested of ["claude-sonnet-4-5", "anthropic/claude-sonnet-4-5"]) {
+		it(`Claude is not sent its unsigned thinking as text by a client that calls it ${requested}`, async () => {
+			let sent = "";
+			const upstream = (async (url: string, init?: RequestInit) => {
+				sent = await new Response(init?.body).text();
+				return ANTHROPIC(url, init);
+			}) as unknown as FetchImpl;
+			const turn = {
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: "plan B", signature: "" },
+					{ type: "text", text: "yes" },
+				],
+			};
+			const target = model("anthropic-messages", "anthropic", "claude-sonnet-4-5", "https://api.anthropic.com");
+			const body = { max_tokens: 100, messages: [...MESSAGES, turn, { role: "user", content: "go on" }] };
+			await answer(target, upstream, "/v1/messages", body, requested);
+			expect(sent).toContain('"yes"');
+			expect(sent).not.toContain("plan B");
+		});
+	}
 });

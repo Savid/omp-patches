@@ -7,4 +7,4 @@
 file = "packages/coding-agent/src/cli/auth-gateway-cli.ts"
 in = "export function resolveGatewayModel("
 before = "const accepts = options?.accepts ?? (() => true);"
-add = "id = mods.servedModelId(id);"
+add = "if (mods.isOpenAIName(id)) return mods.codexModel(id, index.qualified, options?.accepts);"
