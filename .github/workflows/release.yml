@@ -178,17 +178,16 @@ jobs:
           # Last: the tag is what says this series is released, so a run that fails before is made again.
           git tag "$TAG" && git push origin "$TAG"
           gh release create "$TAG" --title "$TAG" --notes-file notes.md
-          for issue in $(gh issue list --state open --search "\"Patches fail on omp\" in:title" --json number,title \
-            -q ".[] | select(.title == \"Patches fail on omp $VERSION\") | .number"); do
+          for issue in $(gh issue list --state open --search "\"on omp $VERSION\" in:title" --json number,title \
+            -q ".[] | select(.title == \"Patches fail on omp $VERSION\" or .title == \"Publishing fails on omp $VERSION\") | .number"); do
             gh issue close "$issue" --comment "Released as $TAG."
           done
 
   report:
-    # Only for omp breaking our changes: a failed publish is tried again every hour.
-    needs: [plan, test]
+    needs: [plan, test, publish]
     if: >-
-      always() && needs.plan.outputs.bump == 'true' &&
-      (needs.test.result == 'failure' || needs.test.result == 'cancelled')
+      always() && needs.plan.outputs.release == 'true' &&
+      (needs.test.result != 'success' || needs.publish.result != 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -200,9 +199,16 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.plan.outputs.version }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TESTED: ${{ needs.test.result }}
         run: |
+          # Plan stops trying a new omp only on the first of these titles.
           title="Patches fail on omp $VERSION"
+          if [ "$TESTED" = success ]; then title="Publishing fails on omp $VERSION"; fi
           if gh issue list --state open --search "\"$title\" in:title" --json number -q '.[].number' | grep -q .; then
+            exit 0
+          fi
+          if [ "$TESTED" = success ]; then
+            gh issue create --title "$title" --body "The tests pass, but publishing failed: $RUN. It is tried again every hour, and this issue closes once it works."
             exit 0
           fi
           gh issue create --title "$title" --body "$(cat <<EOF

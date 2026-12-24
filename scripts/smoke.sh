@@ -57,5 +57,7 @@ docker exec "$name-gateway" bun -e '
 		console.log(`${path} ${status}`);
 		if (status !== 200) process.exitCode = 1;
 	}
+	// Loaded on the first request to a Codex model, so a start alone does not show it is broken.
+	await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
 '
 echo "$image starts and answers"
